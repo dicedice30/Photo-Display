@@ -1888,15 +1888,15 @@ void drawGalleryPreview(int photoIndex) {
       setUIFont(2, true);
       lcd.drawString("Could not load this photo.",210,220);
     }
-  }
-  const uint16_t forest=lcd.color565(18,55,42);
+    const uint16_t forest=lcd.color565(18,55,42);
   lcd.fillRect(0,0,SCREEN_WIDTH,58,forest); lcd.setTextColor(lcd.color565(255,255,250)); setUIFont(2, true);
   lcd.drawString("< PHOTO LIBRARY",20,18);
   String name=photoFiles[photoIndex]; if(name.length()>65) name=name.substring(0,62)+"...";
   setUIFont(1); lcd.drawString(name,260,25);
   lcd.fillRect(0,PHOTO_AREA_HEIGHT,SCREEN_WIDTH,SCREEN_HEIGHT-PHOTO_AREA_HEIGHT,lcd.color565(246,243,234));
   lcd.fillRoundRect(25,405,180,55,10,forest); lcd.fillRoundRect(595,405,180,55,10,lcd.color565(142,45,38));
-  lcd.setTextColor(lcd.color565(255,255,250)); setUIFont(2, true); lcd.drawString("BACK",85,423); lcd.drawString("DELETE",640,423);
+    lcd.setTextColor(lcd.color565(255,255,250)); setUIFont(2, true); lcd.drawString("BACK",85,423); lcd.drawString("DELETE",640,423);
+  }
 }
 
 void drawBrightnessSettings() {
