@@ -617,6 +617,8 @@ void handleTouch(int x, int y) {
 
   uiOpenedAt = millis();
   if (frameScreen == SCREEN_MENU) {
+    // Hidden diagnostic: tap the upper-left title area to open raw RGB565 test.
+    if (y < 104 && x < 150) { frameScreen=SCREEN_COLOR_TEST; drawColorTestScreen(); return; }
     if (y < 90 && x > 650) { returnToSlideshow(); return; }
     if (y >= 175 && y <= 365) {
       if (x < 300) { returnToSlideshow(); }
@@ -1908,29 +1910,37 @@ void drawMainMenu() {
 
 void drawColorTestScreen() {
   DisplayFrameScope displayFrame;
-  const uint16_t ink=displayColor565(20,30,24);
-  const uint16_t cream=displayColor565(244,235,216);
-  lcd.fillScreen(cream);
-  lcd.fillRect(0,0,800,72,displayColor565(20,58,43));
-  lcd.setTextColor(displayColor565(255,248,230)); setUIFont(3,true);
-  lcd.drawString("DISPLAY COLOR TEST",24,18);
+
+  // Raw RGB565 constants: deliberately bypass displayColor565().
+  // These blocks isolate the panel/LovyanGFX graphics path from the UI correction helper.
+  const uint16_t rawBlack = 0x0000;
+  const uint16_t rawWhite = 0xFFFF;
+  const uint16_t rawRed   = 0xF800;
+  const uint16_t rawGreen = 0x07E0;
+  const uint16_t rawBlue  = 0x001F;
+  const uint16_t rawCream = 0xF75B; // RGB(244, 235, 216)
+
+  lcd.fillScreen(rawWhite);
+  lcd.fillRect(0,0,800,72,rawBlack);
+  lcd.setTextColor(rawWhite); setUIFont(3,true);
+  lcd.drawString("RAW RGB565 TEST",24,18);
+
   const int xs[3]={24,278,532};
   const int ys[2]={100,260};
-  const char* names[6]={"RED  (255, 0, 0)","GREEN  (0, 255, 0)","BLUE  (0, 0, 255)","WHITE  (255, 255, 255)","BLACK  (0, 0, 0)","CREAM  (244, 235, 216)"};
-  const uint16_t colors[6]={displayColor565(255,0,0),displayColor565(0,255,0),displayColor565(0,0,255),displayColor565(255,255,255),displayColor565(0,0,0),displayColor565(244,235,216)};
+  const char* names[6]={"RED  (F800)","GREEN  (07E0)","BLUE  (001F)","WHITE  (FFFF)","BLACK  (0000)","CREAM  (F75B)"};
+  const uint16_t colors[6]={rawRed,rawGreen,rawBlue,rawWhite,rawBlack,rawCream};
   for(int i=0;i<6;i++) {
     int x=xs[i%3], y=ys[i/3];
-    lcd.fillRoundRect(x,y,244,132,10,colors[i]);
-    lcd.drawRoundRect(x,y,244,132,10,ink);
-    lcd.setTextColor((i==0||i==1||i==2||i==4)?displayColor565(255,255,255):ink);
+    lcd.fillRect(x,y,244,132,colors[i]);
+    lcd.drawRect(x,y,244,132,rawBlack);
+    lcd.setTextColor((i==0||i==1||i==2||i==4)?rawWhite:rawBlack);
     setUIFont(2,true);
     lcd.drawString(names[i],x+12,y+52);
   }
-  lcd.setTextColor(ink); setUIFont(1);
+  lcd.setTextColor(rawBlack); setUIFont(1);
   lcd.drawString("Compare each block with its printed color name.",24,415);
   lcd.drawString("Tap anywhere to return to the menu.",24,445);
 }
-
 void drawPhotoGallery() {
   DisplayFrameScope displayFrame;
   const uint16_t bg=displayColor565(239,234,220), forest=displayColor565(20,58,43);
