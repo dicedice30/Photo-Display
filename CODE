@@ -18,7 +18,7 @@
 // ==================================================
 
 const char* WIFI_SSID = "KJ Boogies";
-const char* WIFI_PASSWORD = "Maggie2026";
+const char* WIFI_PASSWORD = "CHANGE_ME"; // Set locally; never commit the real password.
 
 bool wifiConnected = false;
 
@@ -145,7 +145,12 @@ int photoNumber = 1;
 String photoFiles[MAX_PHOTOS];
 
 int photoCount = 0;
-int currentPhoto = 0;
+int currentPhoto = 0; // Current slideshow-state index
+#define MAX_SLIDES (MAX_PHOTOS * 2)
+int slideLeft[MAX_SLIDES];
+int slideRight[MAX_SLIDES];
+bool slideIsLandscape[MAX_SLIDES];
+int slideCount = 0;
 
 const unsigned long SLIDE_INTERVAL = 15000;
 unsigned long lastSlideChange = 0;
@@ -292,11 +297,7 @@ void handleTouch(int x, int y) {
     if (x >= 35 && x <= 255) {
       if (photoCount > 0) {
         int previous = currentPhoto - 1;
-
-        if (previous < 0) {
-          previous = photoCount - 1;
-        }
-
+        if (previous < 0) previous = slideCount - 1;
         showPhoto(previous);
       }
     }
@@ -315,8 +316,8 @@ void handleTouch(int x, int y) {
 
     // Next
     else if (x >= 545 && x <= 765) {
-      if (photoCount > 0) {
-        int next = (currentPhoto + 1) % photoCount;
+      if (slideCount > 0) {
+        int next = (currentPhoto + 1) % slideCount;
         showPhoto(next);
       }
     }
@@ -562,6 +563,8 @@ bool readJpegDimensions(const char* path, int &width, int &height) {
 }
 
 
+void buildSlideSequence();
+
 // Find every JPEG inside /photos
 void scanPhotos() {
   photoCount = 0;
@@ -602,6 +605,7 @@ void scanPhotos() {
   folder.close();
 
   Serial.printf("Total photos found: %d\n", photoCount);
+  buildSlideSequence();
 }
 
 
@@ -621,113 +625,151 @@ void drawPhotoControls() {
 }
 
 
-// Display a photograph with its original proportions
+// Determine whether a JPEG is portrait after applying its EXIF orientation.
+bool isPortraitPhoto(int photoIndex) {
+  if (photoIndex < 0 || photoIndex >= photoCount) return false;
+  File file = SD.open(photoFiles[photoIndex].c_str(), FILE_READ);
+  if (!file) return false;
+  if (!jpeg.open(file, drawJPEG)) { file.close(); return false; }
+  int w = jpeg.getWidth();
+  int h = jpeg.getHeight();
+  int orientation = jpeg.getOrientation();
+  jpeg.close();
+  file.close();
+  if (orientation >= 5 && orientation <= 8) {
+    int temp = w; w = h; h = temp;
+  }
+  return h > w;
+}
 
+// Portrait sequence: A+B, C+B, C+D, E+D...; landscapes display alone.
+void buildSlideSequence() {
+  slideCount = 0;
+  int i = 0;
+  while (i < photoCount && slideCount < MAX_SLIDES) {
+    if (!isPortraitPhoto(i)) {
+      slideLeft[slideCount] = i;
+      slideRight[slideCount] = -1;
+      slideIsLandscape[slideCount] = true;
+      slideCount++;
+      i++;
+      continue;
+    }
+
+    int runStart = i;
+    while (i < photoCount && isPortraitPhoto(i)) i++;
+    int runLength = i - runStart;
+
+    if (runLength == 1) {
+      slideLeft[slideCount] = runStart;
+      slideRight[slideCount] = -1;
+      slideIsLandscape[slideCount] = false;
+      slideCount++;
+      continue;
+    }
+
+    int left = runStart;
+    int right = runStart + 1;
+    slideLeft[slideCount] = left;
+    slideRight[slideCount] = right;
+    slideIsLandscape[slideCount] = false;
+    slideCount++;
+
+    for (int p = runStart + 2; p < runStart + runLength && slideCount < MAX_SLIDES; p++) {
+      if (((p - runStart) % 2) == 0) left = p;
+      else right = p;
+      slideLeft[slideCount] = left;
+      slideRight[slideCount] = right;
+      slideIsLandscape[slideCount] = false;
+      slideCount++;
+    }
+  }
+  Serial.printf("Slideshow states created: %d\n", slideCount);
+}
+
+// Decode one JPEG into a target horizontal region, preserving aspect ratio.
+bool drawPhotoInRegion(int photoIndex, int regionX, int regionWidth) {
+  if (photoIndex < 0 || photoIndex >= photoCount) return false;
+  File file = SD.open(photoFiles[photoIndex].c_str(), FILE_READ);
+  if (!file) { Serial.println("Could not open JPEG file."); return false; }
+  if (!jpeg.open(file, drawJPEG)) {
+    Serial.println("JPEGDEC could not open image.");
+    file.close();
+    return false;
+  }
+
+  // Keep the working color/byte-order settings unchanged.
+  jpeg.setPixelType(RGB565_LITTLE_ENDIAN);
+  lcd.setSwapBytes(true);
+
+  int imageWidth = jpeg.getWidth();
+  int imageHeight = jpeg.getHeight();
+  int orientation = jpeg.getOrientation();
+  if (orientation >= 5 && orientation <= 8) {
+    int temp = imageWidth; imageWidth = imageHeight; imageHeight = temp;
+  }
+
+  int options = JPEG_AUTO_ROTATE;
+  int outputWidth = imageWidth;
+  int outputHeight = imageHeight;
+  if (outputWidth > regionWidth || outputHeight > 415) {
+    options |= JPEG_SCALE_HALF; outputWidth /= 2; outputHeight /= 2;
+  }
+  if (outputWidth > regionWidth || outputHeight > 415) {
+    options &= ~JPEG_SCALE_HALF;
+    options |= JPEG_SCALE_QUARTER;
+    outputWidth = imageWidth / 4; outputHeight = imageHeight / 4;
+  }
+  if (outputWidth > regionWidth || outputHeight > 415) {
+    options &= ~JPEG_SCALE_QUARTER;
+    options |= JPEG_SCALE_EIGHTH;
+    outputWidth = imageWidth / 8; outputHeight = imageHeight / 8;
+  }
+
+  int x = regionX + (regionWidth - outputWidth) / 2;
+  int y = (415 - outputHeight) / 2;
+  Serial.printf("Photo %d: source %d x %d, EXIF %d; render %d x %d at %d,%d\n",
+                photoIndex + 1, jpeg.getWidth(), jpeg.getHeight(), orientation,
+                outputWidth, outputHeight, x, y);
+  bool success = jpeg.decode(x, y, options);
+  jpeg.close();
+  file.close();
+  return success;
+}
+
+// Display the selected slideshow state.
 void showPhoto(int index) {
-  if (photoCount == 0) {
+  if (slideCount == 0) {
     lcd.fillScreen(black);
     lcd.setTextColor(white);
     lcd.setTextSize(3);
     lcd.drawString("NO PHOTOS FOUND", 240, 200);
     return;
   }
-
-  if (index < 0 || index >= photoCount) return;
+  if (index < 0 || index >= slideCount) return;
 
   currentPhoto = index;
   photoNumber = currentPhoto + 1;
-
-  String path = photoFiles[currentPhoto];
-
-  Serial.println();
-  Serial.println("Displaying: " + path);
-
   lcd.fillScreen(black);
+  bool success = true;
 
-  File file = SD.open(path.c_str(), FILE_READ);
-
-  if (!file) {
-    Serial.println("Could not open JPEG file.");
-    return;
+  if (slideIsLandscape[index]) {
+    success = drawPhotoInRegion(slideLeft[index], 0, SCREEN_WIDTH);
+  } else if (slideRight[index] >= 0) {
+    success = drawPhotoInRegion(slideLeft[index], 0, SCREEN_WIDTH / 2);
+    success = drawPhotoInRegion(slideRight[index], SCREEN_WIDTH / 2,
+                                SCREEN_WIDTH / 2) && success;
+  } else {
+    // An odd, unpaired portrait is centered across the full display.
+    success = drawPhotoInRegion(slideLeft[index], 0, SCREEN_WIDTH);
   }
-
-  if (!jpeg.open(file, drawJPEG)) {
-    Serial.println("JPEGDEC could not open image.");
-    file.close();
-    return;
-  }
-jpeg.setPixelType(RGB565_LITTLE_ENDIAN);
-lcd.setSwapBytes(true);
-  int imageWidth = jpeg.getWidth();
-  int imageHeight = jpeg.getHeight();
-  int orientation = jpeg.getOrientation();
-
-  Serial.printf(
-    "JPEG dimensions: %d x %d | EXIF orientation: %d\n",
-    imageWidth, imageHeight, orientation
-  );
-
-  // EXIF orientations 5-8 rotate the image by 90 degrees.
-  if (orientation >= 5 && orientation <= 8) {
-    int temp = imageWidth;
-    imageWidth = imageHeight;
-    imageHeight = temp;
-  }
-
-  // Select the smallest decoder reduction needed
-  // to fit inside the photograph area.
-  int options = JPEG_AUTO_ROTATE;
-  int outputWidth = imageWidth;
-  int outputHeight = imageHeight;
-
-  if (outputWidth > SCREEN_WIDTH || outputHeight > 415) {
-    options |= JPEG_SCALE_HALF;
-    outputWidth /= 2;
-    outputHeight /= 2;
-  }
-
-  if (outputWidth > SCREEN_WIDTH || outputHeight > 415) {
-    options &= ~JPEG_SCALE_HALF;
-    options |= JPEG_SCALE_QUARTER;
-    outputWidth = imageWidth / 4;
-    outputHeight = imageHeight / 4;
-  }
-
-  if (outputWidth > SCREEN_WIDTH || outputHeight > 415) {
-    options &= ~JPEG_SCALE_QUARTER;
-    options |= JPEG_SCALE_EIGHTH;
-    outputWidth = imageWidth / 8;
-    outputHeight = imageHeight / 8;
-  }
-
-  int x = (SCREEN_WIDTH - outputWidth) / 2;
-  int y = (415 - outputHeight) / 2;
-
-  Serial.printf(
-    "Rendering at %d x %d, position %d,%d\n",
-    outputWidth, outputHeight, x, y
-  );
-
-  bool success = jpeg.decode(x, y, options);
-
-  jpeg.close();
-
-  Serial.println(
-    success ? "JPEG decoded successfully."
-            : "JPEG decoding failed."
-  );
 
   drawPhotoControls();
-
-  Serial.printf(
-    "Photo %d of %d\n",
-    currentPhoto + 1, photoCount
-  );
-
+  Serial.printf("Slideshow state %d of %d | %s\n",
+                currentPhoto + 1, slideCount,
+                success ? "JPEG decoded successfully." : "JPEG decoding failed.");
   lastSlideChange = millis();
 }
-
-
 
 // ==================================================
 // SETUP
@@ -833,7 +875,7 @@ if (wifiConnected && sdCardReady) {
 
   scanPhotos();
 
-  if (photoCount > 0) {
+  if (slideCount > 0) {
   showPhoto(0);
 } else {
   lcd.fillScreen(black);
@@ -879,11 +921,10 @@ void loop() {
     scanPhotos();
 
     if (photoCount > 0) {
-      if (currentPhoto >= photoCount) {
-        currentPhoto = 0;
+      if (slideCount > 0) {
+        if (currentPhoto >= slideCount) currentPhoto = 0;
+        showPhoto(currentPhoto);
       }
-
-      showPhoto(currentPhoto);
     } else {
       lcd.fillScreen(black);
       lcd.setTextColor(white);
@@ -894,11 +935,9 @@ void loop() {
 
   // Automatic slideshow
   if (!slideshowPaused &&
-      photoCount > 1 &&
+      slideCount > 1 &&
       millis() - lastSlideChange >= SLIDE_INTERVAL) {
-
-    int next = (currentPhoto + 1) % photoCount;
-
+    int next = (currentPhoto + 1) % slideCount;
     showPhoto(next);
   }
 
