@@ -211,12 +211,13 @@ int renderOrientation = 1;
 int renderTargetWidth = 0;
 int renderTargetHeight = 0;
 uint16_t *renderBuffer = nullptr;
+uint16_t *renderXMap = nullptr;
+uint16_t *renderYMap = nullptr;
 
 // Full-slide PSRAM buffers keep the current image visible while the next
 // slide is decoded, then present the completed slide with a short crossfade.
 uint16_t *currentSlideBuffer = nullptr;
 uint16_t *nextSlideBuffer = nullptr;
-uint16_t *transitionBuffer = nullptr;
 bool slideBufferReady = false;
 const int PHOTO_AREA_HEIGHT = 480;
 const int FADE_STEPS = 4;
@@ -227,18 +228,15 @@ bool allocateSlideBuffers() {
   const size_t bytes = (size_t)SCREEN_WIDTH * PHOTO_AREA_HEIGHT * sizeof(uint16_t);
   currentSlideBuffer = (uint16_t *)ps_malloc(bytes);
   nextSlideBuffer = (uint16_t *)ps_malloc(bytes);
-  transitionBuffer = (uint16_t *)ps_malloc(bytes);
-  if (!currentSlideBuffer || !nextSlideBuffer || !transitionBuffer) {
-    Serial.println("Could not allocate slideshow transition buffers.");
+  if (!currentSlideBuffer || !nextSlideBuffer) {
+    Serial.println("Could not allocate slideshow buffers.");
     if (currentSlideBuffer) free(currentSlideBuffer);
     if (nextSlideBuffer) free(nextSlideBuffer);
-    if (transitionBuffer) free(transitionBuffer);
-    currentSlideBuffer = nextSlideBuffer = transitionBuffer = nullptr;
+    currentSlideBuffer = nextSlideBuffer = nullptr;
     return false;
   }
   memset(currentSlideBuffer, 0, bytes);
   memset(nextSlideBuffer, 0, bytes);
-  memset(transitionBuffer, 0, bytes);
   slideBufferReady = false;
   return true;
 }
@@ -319,13 +317,48 @@ void drawPuppyBase() {
                    PUPPY_X + 66, PUPPY_Y + 83, white);
   lcd.fillRoundRect(PUPPY_X + 62, PUPPY_Y + 49, 5, 17, 2, collar);
 }
+static inline void puppyBufferPixel(uint16_t *frame, int x, int y, uint16_t color) {
+  if (!frame || x < 0 || x >= SCREEN_WIDTH || y < 0 || y >= SCREEN_HEIGHT) return;
+  frame[(size_t)y * SCREEN_WIDTH + x] = color;
+}
+static void puppyBufferLine(uint16_t *frame, int x0, int y0, int x1, int y1, uint16_t color) {
+  int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+  int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+  int error = dx + dy;
+  while (true) {
+    puppyBufferPixel(frame, x0, y0, color);
+    if (x0 == x1 && y0 == y1) break;
+    int e2 = error * 2;
+    if (e2 >= dy) { error += dy; x0 += sx; }
+    if (e2 <= dx) { error += dx; y0 += sy; }
+  }
+}
+static void drawPuppyTailPoseDirect(uint16_t *frame, uint8_t pose) {
+  if (!frame) return;
+  const uint16_t forest = displayColor565(20, 58, 43);
+  const uint16_t brindle = displayColor565(112, 67, 42);
+  const uint16_t dark = displayColor565(48, 37, 32);
+  const int bx = PUPPY_X + 146, by = PUPPY_Y + 62;
+  const int oy[15] = {-20,-17,-13,-9,-4,1,6,11,16,20,22,18,13,7,1};
+  const int ox[15] = {17,20,23,25,26,26,25,24,22,20,18,17,17,17,17};
+  const int tx = bx + ox[pose % 15], ty = by + oy[pose % 15];
+  for (int y = PUPPY_Y + 30; y < PUPPY_Y + 88; ++y) {
+    uint16_t *row = frame + (size_t)y * SCREEN_WIDTH + PUPPY_X + 140;
+    for (int x = 0; x < 40; ++x) row[x] = forest;
+  }
+  puppyBufferLine(frame, bx, by, tx, ty, dark);
+  puppyBufferLine(frame, bx + 1, by - 1, tx + 1, ty - 1, brindle);
+  for (int y = -3; y <= 3; ++y)
+    for (int x = -3; x <= 3; ++x)
+      if (x*x + y*y <= 9) puppyBufferPixel(frame, tx+x, ty+y, dark);
+}
 void puppyAnimationTask(void *parameter) {
   uint8_t pose = 0;
+  // JPEG decoding targets PSRAM, so update only the tail in the visible
+  // framebuffer. Avoid full-screen memcpy and repeated VSYNC presentation.
+  uint16_t *front = (uint16_t *)displayFrameBuffers[displayFrontIndex];
   while (puppyAnimationRunning) {
-    {
-      DisplayFrameScope frame;
-      drawPuppyTailPose(pose);
-    }
+    drawPuppyTailPoseDirect(front, pose);
     pose = (pose + 1) % 15;
     vTaskDelay(pdMS_TO_TICKS(175));
   }
@@ -380,35 +413,35 @@ void endPuppyLoader(bool restoreBackground) {
 
 int drawJPEG(JPEGDRAW *pDraw) {
   if (!renderBuffer || renderTargetWidth <= 0 || renderTargetHeight <= 0) return 0;
-
-  for (int sy = 0; sy < pDraw->iHeight; sy++) {
-    for (int sx = 0; sx < pDraw->iWidth; sx++) {
-      int sourceX = pDraw->x - renderOriginX + sx;
-      int sourceY = pDraw->y - renderOriginY + sy;
-      int dx = sourceX;
-      int dy = sourceY;
-
-      switch (renderOrientation) {
-        case 2: dx = decodedImageWidth - 1 - sourceX; dy = sourceY; break;
-        case 3: dx = decodedImageWidth - 1 - sourceX; dy = decodedImageHeight - 1 - sourceY; break;
-        case 4: dx = sourceX; dy = decodedImageHeight - 1 - sourceY; break;
-        case 5: dx = sourceY; dy = sourceX; break;
-        case 6: dx = decodedImageHeight - 1 - sourceY; dy = sourceX; break;
-        case 7: dx = decodedImageHeight - 1 - sourceY; dy = decodedImageWidth - 1 - sourceX; break;
-        case 8: dx = sourceY; dy = decodedImageWidth - 1 - sourceX; break;
+  const bool swapAxes = renderOrientation >= 5 && renderOrientation <= 8;
+  for (int sy = 0; sy < pDraw->iHeight; ++sy) {
+    const int sourceY = pDraw->y - renderOriginY + sy;
+    if (sourceY < 0 || sourceY >= decodedImageHeight) continue;
+    for (int sx = 0; sx < pDraw->iWidth; ++sx) {
+      const int sourceX = pDraw->x - renderOriginX + sx;
+      if (sourceX < 0 || sourceX >= decodedImageWidth) continue;
+      int tx, ty;
+      if (renderXMap && renderYMap) {
+        tx = swapAxes ? renderYMap[sourceY] : renderXMap[sourceX];
+        ty = swapAxes ? renderXMap[sourceX] : renderYMap[sourceY];
+      } else {
+        int dx = sourceX, dy = sourceY;
+        switch (renderOrientation) {
+          case 2: dx = decodedImageWidth - 1 - sourceX; break;
+          case 3: dx = decodedImageWidth - 1 - sourceX; dy = decodedImageHeight - 1 - sourceY; break;
+          case 4: dy = decodedImageHeight - 1 - sourceY; break;
+          case 5: dx = sourceY; dy = sourceX; break;
+          case 6: dx = decodedImageHeight - 1 - sourceY; dy = sourceX; break;
+          case 7: dx = decodedImageHeight - 1 - sourceY; dy = decodedImageWidth - 1 - sourceX; break;
+          case 8: dx = sourceY; dy = decodedImageWidth - 1 - sourceX; break;
+        }
+        const int ow = swapAxes ? decodedImageHeight : decodedImageWidth;
+        const int oh = swapAxes ? decodedImageWidth : decodedImageHeight;
+        tx = (int)((int64_t)dx * renderTargetWidth / ow);
+        ty = (int)((int64_t)dy * renderTargetHeight / oh);
       }
-
-      int orientedWidth = (renderOrientation >= 5 && renderOrientation <= 8)
-                            ? decodedImageHeight : decodedImageWidth;
-      int orientedHeight = (renderOrientation >= 5 && renderOrientation <= 8)
-                             ? decodedImageWidth : decodedImageHeight;
-      int targetX = (int)((int64_t)dx * renderTargetWidth / orientedWidth);
-      int targetY = (int)((int64_t)dy * renderTargetHeight / orientedHeight);
-      if (targetX >= 0 && targetX < renderTargetWidth &&
-          targetY >= 0 && targetY < renderTargetHeight) {
-        renderBuffer[targetY * renderTargetWidth + targetX] =
-          pDraw->pPixels[sy * pDraw->iWidth + sx];
-      }
+      if (tx >= 0 && tx < renderTargetWidth && ty >= 0 && ty < renderTargetHeight)
+        renderBuffer[ty * renderTargetWidth + tx] = pDraw->pPixels[sy * pDraw->iWidth + sx];
     }
   }
   return 1;
@@ -1496,14 +1529,46 @@ bool drawJpegPathInRegion(const String &photoPath, int regionX, int regionWidth)
   renderOrientation = orientation;
   renderTargetWidth = targetWidth;
   renderTargetHeight = targetHeight;
+  if (renderXMap) { free(renderXMap); renderXMap = nullptr; }
+  if (renderYMap) { free(renderYMap); renderYMap = nullptr; }
+  renderXMap = (uint16_t *)ps_malloc((size_t)decodedWidth * sizeof(uint16_t));
+  renderYMap = (uint16_t *)ps_malloc((size_t)decodedHeight * sizeof(uint16_t));
+  if (renderXMap && renderYMap) {
+    if (!swapsAxes) {
+      for (int x = 0; x < decodedWidth; ++x) {
+        int ox = (orientation == 2 || orientation == 3) ? decodedWidth - 1 - x : x;
+        renderXMap[x] = (uint16_t)((int64_t)ox * targetWidth / orientedWidth);
+      }
+      for (int y = 0; y < decodedHeight; ++y) {
+        int oy = (orientation == 3 || orientation == 4) ? decodedHeight - 1 - y : y;
+        renderYMap[y] = (uint16_t)((int64_t)oy * targetHeight / orientedHeight);
+      }
+    } else {
+      for (int x = 0; x < decodedWidth; ++x) {
+        int oy = (orientation == 7 || orientation == 8) ? decodedWidth - 1 - x : x;
+        renderXMap[x] = (uint16_t)((int64_t)oy * targetHeight / orientedHeight);
+      }
+      for (int y = 0; y < decodedHeight; ++y) {
+        int ox = (orientation == 6 || orientation == 7) ? decodedHeight - 1 - y : y;
+        renderYMap[y] = (uint16_t)((int64_t)ox * targetWidth / orientedWidth);
+      }
+    }
+  } else {
+    if (renderXMap) { free(renderXMap); renderXMap = nullptr; }
+    if (renderYMap) { free(renderYMap); renderYMap = nullptr; }
+    Serial.println("JPEG map allocation failed; using fallback transform.");
+  }
 
   Serial.printf("JPEG: source %d x %d, EXIF %d; output %d x %d at %d,%d (decode 1/%d)\n",
                 sourceWidth, sourceHeight, orientation,
                 targetWidth, targetHeight, renderOriginX, renderOriginY, divisor);
-
+  const uint32_t decodeStarted = millis();
   bool success = jpeg.decode(renderOriginX, renderOriginY, options);
+  Serial.printf("JPEG decode completed in %lu ms.\n", (unsigned long)(millis() - decodeStarted));
   jpeg.close();
   file.close();
+  if (renderXMap) { free(renderXMap); renderXMap = nullptr; }
+  if (renderYMap) { free(renderYMap); renderYMap = nullptr; }
 
   if (success && nextSlideBuffer) {
     // Compose into the off-screen slide. Both portraits are ready before
@@ -1781,6 +1846,7 @@ void drawPhotoMetadata(int photoIndex, int regionX, int regionWidth) {
 
 // Display the selected slideshow state.
 void showPhoto(int index, bool showLoader = false) {
+  const uint32_t photoStarted = millis();
   if (slideCount == 0) {
     lcd.fillScreen(black);
     lcd.setTextColor(white);
@@ -1870,9 +1936,11 @@ void showPhoto(int index, bool showLoader = false) {
   }
 
   drawPhotoControls();
-  Serial.printf("Slideshow state %d of %d | %s\n",
+  Serial.printf("Slideshow state %d of %d | %s | total %lu ms | heap %u | PSRAM %u\n",
                 currentPhoto + 1, slideCount,
-                success ? "JPEG decoded successfully." : "JPEG decoding failed.");
+                success ? "JPEG decoded successfully." : "JPEG decoding failed.",
+                (unsigned long)(millis() - photoStarted),
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
   lastSlideChange = millis();
 }
 
