@@ -862,12 +862,10 @@ bool drawPhotoInRegion(int photoIndex, int regionX, int regionWidth) {
 // EXIF DATE/TIME AND GPS METADATA
 // ==================================================
 
-struct PhotoMetadata {
-  String dateTime;
-  String coordinates;
-  bool hasDate;
-  bool hasGPS;
-};
+String photoMetaDateTime;
+String photoMetaCoordinates;
+bool photoMetaHasDate = false;
+bool photoMetaHasGPS = false;
 
 uint16_t exifU16(File &file, uint32_t offset, bool littleEndian) {
   if (!file.seek(offset)) return 0;
@@ -929,16 +927,17 @@ double exifGpsValue(File &file, uint32_t gpsIfd, uint16_t count,
   return result;
 }
 
-PhotoMetadata readPhotoMetadata(const char *path) {
-  PhotoMetadata meta;
-  meta.hasDate = false;
-  meta.hasGPS = false;
+void readPhotoMetadata(const char *path) {
+  photoMetaDateTime = "";
+  photoMetaCoordinates = "";
+  photoMetaHasDate = false;
+  photoMetaHasGPS = false;
   File file = SD.open(path, FILE_READ);
-  if (!file) return meta;
+  if (!file) return;
 
   if (file.read() != 0xFF || file.read() != 0xD8) {
     file.close();
-    return meta;
+    return;
   }
 
   uint32_t tiffBase = 0;
@@ -965,17 +964,17 @@ PhotoMetadata readPhotoMetadata(const char *path) {
 
   if (!tiffBase) {
     file.close();
-    return meta;
+    return;
   }
 
   bool little = exifU16(file, tiffBase, true) == 0x4949;
   if (!little && exifU16(file, tiffBase, false) != 0x4D4D) {
     file.close();
-    return meta;
+    return;
   }
   if (exifU16(file, tiffBase + 2, little) != 42) {
     file.close();
-    return meta;
+    return;
   }
 
   uint32_t ifd0 = tiffBase + exifU32(file, tiffBase + 4, little);
@@ -991,17 +990,17 @@ PhotoMetadata readPhotoMetadata(const char *path) {
     uint16_t exifCount = exifU16(file, exifIfd, little);
     if (exifEntry(file, exifIfd, exifCount, 0x9003, little, type, n, value) &&
         type == 2 && n >= 19) {
-      meta.dateTime = exifAscii(file, n <= 4 ? exifIfd + 8 : tiffBase + value, n);
-      meta.hasDate = meta.dateTime.length() >= 19;
+      photoMetaDateTime = exifAscii(file, n <= 4 ? exifIfd + 8 : tiffBase + value, n);
+      photoMetaHasDate = photoMetaDateTime.length() >= 19;
     }
   }
 
   // Fall back to the general TIFF DateTime tag.
-  if (!meta.hasDate &&
+  if (!photoMetaHasDate &&
       exifEntry(file, ifd0, count0, 0x0132, little, type, n, value) &&
       type == 2 && n >= 19) {
-    meta.dateTime = exifAscii(file, n <= 4 ? ifd0 + 8 : tiffBase + value, n);
-    meta.hasDate = meta.dateTime.length() >= 19;
+    photoMetaDateTime = exifAscii(file, n <= 4 ? ifd0 + 8 : tiffBase + value, n);
+    photoMetaHasDate = photoMetaDateTime.length() >= 19;
   }
 
   // GPS IFD: latitude/longitude in degrees, minutes, seconds.
@@ -1026,37 +1025,37 @@ PhotoMetadata readPhotoMetadata(const char *path) {
       snprintf(coords, sizeof(coords), "%.5f%c, %.5f%c",
                fabs(lat), lat < 0 ? 'S' : 'N',
                fabs(lon), lon < 0 ? 'W' : 'E');
-      meta.coordinates = coords;
-      meta.hasGPS = true;
+      photoMetaCoordinates = coords;
+      photoMetaHasGPS = true;
     }
   }
 
   file.close();
-  return meta;
+  return;
 }
 
 void drawPhotoMetadata(int photoIndex, int regionX, int regionWidth) {
   if (photoIndex < 0 || photoIndex >= photoCount) return;
-  PhotoMetadata meta = readPhotoMetadata(photoFiles[photoIndex].c_str());
-  if (!meta.hasDate && !meta.hasGPS) return;
+  readPhotoMetadata(photoFiles[photoIndex].c_str());
+  if (!photoMetaHasDate && !photoMetaHasGPS) return;
 
   String line;
-  if (meta.hasDate) {
+  if (photoMetaHasDate) {
     // EXIF format: YYYY:MM:DD HH:MM:SS
-    line = meta.dateTime.substring(0, 4) + "-" +
-           meta.dateTime.substring(5, 7) + "-" +
-           meta.dateTime.substring(8, 10) + "  " +
-           meta.dateTime.substring(11, 16);
+    line = photoMetaDateTime.substring(0, 4) + "-" +
+           photoMetaDateTime.substring(5, 7) + "-" +
+           photoMetaDateTime.substring(8, 10) + "  " +
+           photoMetaDateTime.substring(11, 16);
   }
-  if (meta.hasGPS) {
+  if (photoMetaHasGPS) {
     if (line.length()) line += "  |  ";
-    line += meta.coordinates;
+    line += photoMetaCoordinates;
   }
 
   lcd.setTextSize(1);
-  lcd.setTextDatum(BL_TEXT);
+  lcd.setTextDatum(TL_DATUM);
   int x = regionX + 12;
-  int y = 462;
+  int y = 466;
   lcd.setTextColor(TFT_BLACK);
   lcd.drawString(line, x + 1, y + 1);
   lcd.setTextColor(TFT_WHITE);
