@@ -7,7 +7,11 @@
 #include <SD.h>
 #include <WiFi.h>
 #include <Preferences.h>
-#include <qrcode.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
+#include <esp_cache.h>
+#include "qrcode.h"
 
 #include <PCA9557.h>
 #include <LovyanGFX.hpp>
@@ -113,16 +117,48 @@ public:
   }
 };
 
+
    LGFX lcd;
+
+// Empirical RGB channel correction from the CrowPanel V3 color test:
+// requested R -> physical B, G -> physical R, B -> physical G.
+// Pre-rotate generated graphics colors so the panel displays the intended RGB.
+// JPEGDEC's decoded pixel data is not passed through this helper.
+uint16_t displayColor565(uint8_t r, uint8_t g, uint8_t b) {
+  // The raw RGB565 diagnostic shows a 16-bit byte-order reversal:
+  // F800 (red) appears blue, 07E0 (green) appears red, and 001F (blue) appears green.
+  // Build standard RGB565, then byte-swap it so the RGB panel receives the intended channels.
+  const uint16_t rgb565 =
+      ((uint16_t)(r & 0xF8) << 8) |
+      ((uint16_t)(g & 0xFC) << 3) |
+      ((uint16_t)b >> 3);
+  return (uint16_t)((rgb565 << 8) | (rgb565 >> 8));
+}
+
+// Use LovyanGFX's built-in FreeSans Bold typeface throughout the interface.
+// FreeSans is a clean Helvetica-style sans serif; the bold variants are built
+// into LovyanGFX, so no extra font files or flash assets are required.
+void setUIFont(uint8_t size, bool bold = true) {
+  (void)bold; // The photo-frame UI intentionally uses bold text everywhere.
+  switch (size) {
+    case 1: lcd.setFont(&fonts::FreeSansBold9pt7b); break;
+    case 2: lcd.setFont(&fonts::FreeSansBold12pt7b); break;
+    default: lcd.setFont(&fonts::FreeSansBold18pt7b); break;
+  }
+  lcd.setTextSize(1);
+  lcd.setTextDatum(TL_DATUM); // Reset datum after centered loader text.
+}
 
 uint8_t *displayFrameBuffers[2] = { nullptr, nullptr };
 int displayFrontIndex = 0;
 int displayBackIndex = 1;
 uint8_t displayFrameDepth = 0;
 bool displayFrameBuffersReady = false;
+SemaphoreHandle_t displayFrameMutex = nullptr;
 
 void beginDisplayFrame() {
   if (!displayFrameBuffersReady) return;
+  if (displayFrameMutex) xSemaphoreTakeRecursive(displayFrameMutex, portMAX_DELAY);
   if (displayFrameDepth++ == 0) {
     const size_t bytes = (size_t)SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(uint16_t);
     memcpy(displayFrameBuffers[displayBackIndex], displayFrameBuffers[displayFrontIndex], bytes);
@@ -132,7 +168,12 @@ void beginDisplayFrame() {
 
 void endDisplayFrame() {
   if (!displayFrameBuffersReady || displayFrameDepth == 0) return;
-  if (--displayFrameDepth != 0) return;
+  if (--displayFrameDepth != 0) {
+    // Every nested begin took the recursive mutex; release the matching
+    // recursion level before returning to the outer display-frame scope.
+    if (displayFrameMutex) xSemaphoreGiveRecursive(displayFrameMutex);
+    return;
+  }
   uint8_t *completed = displayFrameBuffers[displayBackIndex];
   if (lcd._bus_instance.presentFrameBuffer(completed, 100)) {
     int oldFront = displayFrontIndex;
@@ -142,6 +183,7 @@ void endDisplayFrame() {
     Serial.println("VSYNC framebuffer presentation timed out; retaining current frame.");
   }
   lcd._panel_instance.setDrawBuffer(displayFrameBuffers[displayBackIndex]);
+  if (displayFrameMutex) xSemaphoreGiveRecursive(displayFrameMutex);
 }
 
 bool initializeDisplayFrameBuffers() {
@@ -175,69 +217,250 @@ int renderOrientation = 1;
 int renderTargetWidth = 0;
 int renderTargetHeight = 0;
 uint16_t *renderBuffer = nullptr;
+int renderBufferStride = 0;
+uint16_t *renderXMap = nullptr;
+uint16_t *renderYMap = nullptr;
+size_t renderXMapCapacity = 0;
+size_t renderYMapCapacity = 0;
 
-// Full-slide PSRAM buffers keep the current image visible while the next
-// slide is decoded, then present the completed slide with a short crossfade.
+// Two full-slide PSRAM buffers keep the current image visible while the next
+// slide is decoded, then swap buffer roles after one completed VSYNC update.
 uint16_t *currentSlideBuffer = nullptr;
 uint16_t *nextSlideBuffer = nullptr;
-uint16_t *transitionBuffer = nullptr;
 bool slideBufferReady = false;
 const int PHOTO_AREA_HEIGHT = 480;
-const int FADE_STEPS = 4;
-const int FADE_FRAME_DELAY_MS = 18;
 
 bool allocateSlideBuffers() {
-  if (currentSlideBuffer && nextSlideBuffer && transitionBuffer) return true;
+  if (currentSlideBuffer && nextSlideBuffer) return true;
   const size_t bytes = (size_t)SCREEN_WIDTH * PHOTO_AREA_HEIGHT * sizeof(uint16_t);
   currentSlideBuffer = (uint16_t *)ps_malloc(bytes);
   nextSlideBuffer = (uint16_t *)ps_malloc(bytes);
-  transitionBuffer = (uint16_t *)ps_malloc(bytes);
-  if (!currentSlideBuffer || !nextSlideBuffer || !transitionBuffer) {
-    Serial.println("Could not allocate slideshow transition buffers.");
+  if (!currentSlideBuffer || !nextSlideBuffer) {
+    Serial.println("Could not allocate slideshow buffers.");
     if (currentSlideBuffer) free(currentSlideBuffer);
     if (nextSlideBuffer) free(nextSlideBuffer);
-    if (transitionBuffer) free(transitionBuffer);
-    currentSlideBuffer = nextSlideBuffer = transitionBuffer = nullptr;
+    currentSlideBuffer = nextSlideBuffer = nullptr;
     return false;
   }
   memset(currentSlideBuffer, 0, bytes);
   memset(nextSlideBuffer, 0, bytes);
-  memset(transitionBuffer, 0, bytes);
   slideBufferReady = false;
   return true;
 }
 
+// Touch-triggered animated dog loader adapted from the 15-pose
+// wagging-tail drawing in minafletcher/Dog-Animation. The browser Canvas
+// implementation is re-drawn with native LovyanGFX primitives.
+const int PUPPY_X = 310, PUPPY_Y = 180, PUPPY_W = 180, PUPPY_H = 120;
+uint16_t puppyLoaderBackground[PUPPY_W * PUPPY_H];
+bool puppyLoaderBackgroundSaved = false;
+volatile bool puppyAnimationRunning = false;
+TaskHandle_t puppyAnimationTaskHandle = nullptr;
+
+void drawPuppyTailPose(uint8_t pose) {
+  const uint16_t brindle = displayColor565(112, 67, 42);
+  const uint16_t darkBrindle = displayColor565(48, 37, 32);
+  const int baseX = PUPPY_X + 146;
+  const int baseY = PUPPY_Y + 62;
+  const int tipOffsets[15] = {-20,-17,-13,-9,-4,1,6,11,16,20,22,18,13,7,1};
+  const int tipXOffsets[15] = {17,20,23,25,26,26,25,24,22,20,18,17,17,17,17};
+  const int tipX = baseX + tipXOffsets[pose % 15];
+  const int tipY = baseY + tipOffsets[pose % 15];
+
+  // Clear only the tail's dedicated area, leaving the dog perfectly still.
+  lcd.fillRect(PUPPY_X + 140, PUPPY_Y + 30, 40, 58,
+               displayColor565(20, 58, 43));
+  lcd.drawLine(baseX, baseY, tipX, tipY, darkBrindle);
+  lcd.drawLine(baseX + 1, baseY - 1, tipX + 1, tipY - 1, brindle);
+  lcd.fillCircle(tipX, tipY, 3, darkBrindle);
+}
+
+void drawPuppyBase() {
+  const uint16_t forest = displayColor565(20, 58, 43);
+  const uint16_t brindle = displayColor565(112, 67, 42);
+  const uint16_t brindleLight = displayColor565(145, 91, 55);
+  const uint16_t dark = displayColor565(38, 31, 29);
+  const uint16_t muzzle = displayColor565(35, 32, 31);
+  const uint16_t cream = displayColor565(246, 237, 218);
+  const uint16_t white = displayColor565(255, 250, 239);
+  const uint16_t collar = displayColor565(177, 66, 53);
+
+  lcd.fillRoundRect(PUPPY_X + 8, PUPPY_Y + 4, 164, 108, 18, forest);
+
+  // Compact side-on Boxer silhouette: broad chest, muscular body and short legs.
+  lcd.fillEllipse(PUPPY_X + 104, PUPPY_Y + 65, 43, 25, brindle);
+  lcd.fillEllipse(PUPPY_X + 69, PUPPY_Y + 63, 27, 29, brindle);
+  lcd.fillRoundRect(PUPPY_X + 82, PUPPY_Y + 78, 15, 25, 5, brindle);
+  lcd.fillRoundRect(PUPPY_X + 119, PUPPY_Y + 78, 15, 25, 5, brindle);
+  lcd.fillRoundRect(PUPPY_X + 77, PUPPY_Y + 96, 24, 7, 3, cream);
+  lcd.fillRoundRect(PUPPY_X + 115, PUPPY_Y + 96, 25, 7, 3, cream);
+
+  // White chest and small white toes.
+  lcd.fillEllipse(PUPPY_X + 66, PUPPY_Y + 75, 14, 22, white);
+  lcd.fillRoundRect(PUPPY_X + 80, PUPPY_Y + 97, 9, 5, 2, white);
+  lcd.fillRoundRect(PUPPY_X + 122, PUPPY_Y + 97, 9, 5, 2, white);
+
+  // Brindle striping across the shoulder and flank.
+  lcd.drawLine(PUPPY_X + 91, PUPPY_Y + 48, PUPPY_X + 101, PUPPY_Y + 82, dark);
+  lcd.drawLine(PUPPY_X + 104, PUPPY_Y + 43, PUPPY_X + 113, PUPPY_Y + 82, dark);
+  lcd.drawLine(PUPPY_X + 119, PUPPY_Y + 45, PUPPY_X + 126, PUPPY_Y + 79, dark);
+  lcd.drawLine(PUPPY_X + 133, PUPPY_Y + 51, PUPPY_X + 138, PUPPY_Y + 75, dark);
+  lcd.drawLine(PUPPY_X + 95, PUPPY_Y + 51, PUPPY_X + 101, PUPPY_Y + 68, brindleLight);
+  lcd.drawLine(PUPPY_X + 116, PUPPY_Y + 48, PUPPY_X + 121, PUPPY_Y + 66, brindleLight);
+
+  // Boxer head: broad skull, short square muzzle and dark facial mask.
+  lcd.fillEllipse(PUPPY_X + 48, PUPPY_Y + 39, 25, 24, brindle);
+  lcd.fillEllipse(PUPPY_X + 33, PUPPY_Y + 48, 19, 14, muzzle);
+  lcd.fillEllipse(PUPPY_X + 24, PUPPY_Y + 52, 12, 9, cream);
+  lcd.fillEllipse(PUPPY_X + 50, PUPPY_Y + 22, 10, 16, dark);
+  lcd.fillEllipse(PUPPY_X + 37, PUPPY_Y + 24, 8, 13, brindle);
+  lcd.fillCircle(PUPPY_X + 39, PUPPY_Y + 36, 2, white);
+  lcd.fillCircle(PUPPY_X + 25, PUPPY_Y + 47, 4, dark);
+  lcd.drawLine(PUPPY_X + 20, PUPPY_Y + 57, PUPPY_X + 31, PUPPY_Y + 58, white);
+
+  // White throat blaze and simple collar.
+  lcd.fillTriangle(PUPPY_X + 57, PUPPY_Y + 55,
+                   PUPPY_X + 73, PUPPY_Y + 57,
+                   PUPPY_X + 66, PUPPY_Y + 83, white);
+  lcd.fillRoundRect(PUPPY_X + 62, PUPPY_Y + 49, 5, 17, 2, collar);
+}
+static inline void puppyBufferPixel(uint16_t *frame, int x, int y, uint16_t color) {
+  if (!frame || x < 0 || x >= SCREEN_WIDTH || y < 0 || y >= SCREEN_HEIGHT) return;
+  frame[(size_t)y * SCREEN_WIDTH + x] = color;
+}
+static void puppyBufferLine(uint16_t *frame, int x0, int y0, int x1, int y1, uint16_t color) {
+  int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+  int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+  int error = dx + dy;
+  while (true) {
+    puppyBufferPixel(frame, x0, y0, color);
+    if (x0 == x1 && y0 == y1) break;
+    int e2 = error * 2;
+    if (e2 >= dy) { error += dy; x0 += sx; }
+    if (e2 <= dx) { error += dx; y0 += sy; }
+  }
+}
+static void drawPuppyTailPoseDirect(uint16_t *frame, uint8_t pose) {
+  if (!frame) return;
+  const uint16_t forest = displayColor565(20, 58, 43);
+  const uint16_t brindle = displayColor565(112, 67, 42);
+  const uint16_t dark = displayColor565(48, 37, 32);
+  const int bx = PUPPY_X + 146, by = PUPPY_Y + 62;
+  const int oy[15] = {-20,-17,-13,-9,-4,1,6,11,16,20,22,18,13,7,1};
+  const int ox[15] = {17,20,23,25,26,26,25,24,22,20,18,17,17,17,17};
+  const int tx = bx + ox[pose % 15], ty = by + oy[pose % 15];
+  const int tailX = PUPPY_X + 140;
+  for (int y = PUPPY_Y + 30; y < PUPPY_Y + 88; ++y) {
+    uint16_t *row = frame + (size_t)y * SCREEN_WIDTH + tailX;
+    for (int x = 0; x < 40; ++x) row[x] = forest;
+  }
+  puppyBufferLine(frame, bx, by, tx, ty, dark);
+  puppyBufferLine(frame, bx + 1, by - 1, tx + 1, ty - 1, brindle);
+  for (int y = -3; y <= 3; ++y)
+    for (int x = -3; x <= 3; ++x)
+      if (x*x + y*y <= 9) puppyBufferPixel(frame, tx+x, ty+y, dark);
+
+  // RGB scanout reads PSRAM through DMA. Flush only the changed tail rows so
+  // the live panel sees the CPU's updates without presenting a new frame.
+  for (int y = PUPPY_Y + 30; y < PUPPY_Y + 88; ++y) {
+    void *row = frame + (size_t)y * SCREEN_WIDTH + tailX;
+    esp_cache_msync(row, 40 * sizeof(uint16_t),
+                    ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+  }
+}
+void puppyAnimationTask(void *parameter) {
+  uint8_t pose = 0;
+  // JPEG decoding targets PSRAM, so update only the tail in the visible
+  // framebuffer. Avoid full-screen memcpy and repeated VSYNC presentation.
+  uint16_t *front = (uint16_t *)displayFrameBuffers[displayFrontIndex];
+  while (puppyAnimationRunning) {
+    drawPuppyTailPoseDirect(front, pose);
+    pose = (pose + 1) % 15;
+    vTaskDelay(pdMS_TO_TICKS(175));
+  }
+  puppyAnimationTaskHandle = nullptr;
+  vTaskDelete(nullptr);
+}
+
+void beginPuppyLoader() {
+  if (!displayFrameBuffersReady) return;
+  uint16_t *front = (uint16_t *)displayFrameBuffers[displayFrontIndex];
+  for (int row = 0; row < PUPPY_H; ++row) {
+    memcpy(&puppyLoaderBackground[row * PUPPY_W],
+           front + (PUPPY_Y + row) * SCREEN_WIDTH + PUPPY_X,
+           PUPPY_W * sizeof(uint16_t));
+  }
+  puppyLoaderBackgroundSaved = true;
+
+  {
+    DisplayFrameScope frame;
+    drawPuppyBase();
+    drawPuppyTailPose(0);
+    const uint16_t cream = displayColor565(255, 248, 226);
+    lcd.setTextColor(cream);
+    setUIFont(1, true);
+    lcd.setTextDatum(MC_DATUM);
+    lcd.drawString("LOADING PHOTO", PUPPY_X + PUPPY_W / 2, PUPPY_Y + 96);
+    lcd.setTextDatum(TL_DATUM);
+  }
+
+  // The tail task updates only its small region of the visible framebuffer;
+  // it does not copy or present full frames while JPEGDEC is working.
+  puppyAnimationRunning = true;
+  // JPEGDEC runs synchronously in Arduino's loop task on core 1.
+  // Run the wag animation on core 0 so decoding cannot starve its frame updates.
+  if (xTaskCreatePinnedToCore(puppyAnimationTask, "puppyWag", 4096, nullptr,
+                              1, &puppyAnimationTaskHandle, 0) != pdPASS) {
+    Serial.println("Could not start Boxer loading animation task.");
+    puppyAnimationRunning = false;
+    puppyAnimationTaskHandle = nullptr;
+  }
+}
+
+void endPuppyLoader(bool restoreBackground) {
+  const uint32_t stopStarted = millis();
+  puppyAnimationRunning = false;
+  while (puppyAnimationTaskHandle != nullptr) delay(1);
+  Serial.printf("Boxer loader task stopped in %lu ms.\n",
+                (unsigned long)(millis() - stopStarted));
+  if (restoreBackground && puppyLoaderBackgroundSaved && displayFrameBuffersReady) {
+    DisplayFrameScope frame;
+    lcd.pushImage(PUPPY_X, PUPPY_Y, PUPPY_W, PUPPY_H, puppyLoaderBackground);
+  }
+  puppyLoaderBackgroundSaved = false;
+}
+
 int drawJPEG(JPEGDRAW *pDraw) {
   if (!renderBuffer || renderTargetWidth <= 0 || renderTargetHeight <= 0) return 0;
-
-  for (int sy = 0; sy < pDraw->iHeight; sy++) {
-    for (int sx = 0; sx < pDraw->iWidth; sx++) {
-      int sourceX = pDraw->x - renderOriginX + sx;
-      int sourceY = pDraw->y - renderOriginY + sy;
-      int dx = sourceX;
-      int dy = sourceY;
-
-      switch (renderOrientation) {
-        case 2: dx = decodedImageWidth - 1 - sourceX; dy = sourceY; break;
-        case 3: dx = decodedImageWidth - 1 - sourceX; dy = decodedImageHeight - 1 - sourceY; break;
-        case 4: dx = sourceX; dy = decodedImageHeight - 1 - sourceY; break;
-        case 5: dx = sourceY; dy = sourceX; break;
-        case 6: dx = decodedImageHeight - 1 - sourceY; dy = sourceX; break;
-        case 7: dx = decodedImageHeight - 1 - sourceY; dy = decodedImageWidth - 1 - sourceX; break;
-        case 8: dx = sourceY; dy = decodedImageWidth - 1 - sourceX; break;
+  const bool swapAxes = renderOrientation >= 5 && renderOrientation <= 8;
+  for (int sy = 0; sy < pDraw->iHeight; ++sy) {
+    const int sourceY = pDraw->y - renderOriginY + sy;
+    if (sourceY < 0 || sourceY >= decodedImageHeight) continue;
+    for (int sx = 0; sx < pDraw->iWidth; ++sx) {
+      const int sourceX = pDraw->x - renderOriginX + sx;
+      if (sourceX < 0 || sourceX >= decodedImageWidth) continue;
+      int tx, ty;
+      if (renderXMap && renderYMap) {
+        tx = swapAxes ? renderYMap[sourceY] : renderXMap[sourceX];
+        ty = swapAxes ? renderXMap[sourceX] : renderYMap[sourceY];
+      } else {
+        int dx = sourceX, dy = sourceY;
+        switch (renderOrientation) {
+          case 2: dx = decodedImageWidth - 1 - sourceX; break;
+          case 3: dx = decodedImageWidth - 1 - sourceX; dy = decodedImageHeight - 1 - sourceY; break;
+          case 4: dy = decodedImageHeight - 1 - sourceY; break;
+          case 5: dx = sourceY; dy = sourceX; break;
+          case 6: dx = decodedImageHeight - 1 - sourceY; dy = sourceX; break;
+          case 7: dx = decodedImageHeight - 1 - sourceY; dy = decodedImageWidth - 1 - sourceX; break;
+          case 8: dx = sourceY; dy = decodedImageWidth - 1 - sourceX; break;
+        }
+        const int ow = swapAxes ? decodedImageHeight : decodedImageWidth;
+        const int oh = swapAxes ? decodedImageWidth : decodedImageHeight;
+        tx = (int)((int64_t)dx * renderTargetWidth / ow);
+        ty = (int)((int64_t)dy * renderTargetHeight / oh);
       }
-
-      int orientedWidth = (renderOrientation >= 5 && renderOrientation <= 8)
-                            ? decodedImageHeight : decodedImageWidth;
-      int orientedHeight = (renderOrientation >= 5 && renderOrientation <= 8)
-                             ? decodedImageWidth : decodedImageHeight;
-      int targetX = (int)((int64_t)dx * renderTargetWidth / orientedWidth);
-      int targetY = (int)((int64_t)dy * renderTargetHeight / orientedHeight);
-      if (targetX >= 0 && targetX < renderTargetWidth &&
-          targetY >= 0 && targetY < renderTargetHeight) {
-        renderBuffer[targetY * renderTargetWidth + targetX] =
-          pDraw->pPixels[sy * pDraw->iWidth + sx];
-      }
+      if (tx >= 0 && tx < renderTargetWidth && ty >= 0 && ty < renderTargetHeight)
+        renderBuffer[ty * renderBufferStride + tx] = pDraw->pPixels[sy * pDraw->iWidth + sx];
     }
   }
   return 1;
@@ -268,6 +491,15 @@ int photoNumber = 1;
 #define MAX_PHOTOS 100
 
 String photoFiles[MAX_PHOTOS];
+String photoMetaDateTime;
+String photoMetaCoordinates;
+bool photoMetaHasDate = false;
+bool photoMetaHasGPS = false;
+String photoMetaDateCache[MAX_PHOTOS];
+String photoMetaCoordinatesCache[MAX_PHOTOS];
+bool photoMetaHasDateCache[MAX_PHOTOS] = {};
+bool photoMetaHasGPSCache[MAX_PHOTOS] = {};
+bool photoIsPortraitCache[MAX_PHOTOS] = {};
 
 int photoCount = 0;
 int currentPhoto = 0; // Current slideshow-state index
@@ -282,7 +514,7 @@ unsigned long lastSlideChange = 0;
 
 bool photoListNeedsRefresh = false;
 
-enum FrameScreen { SCREEN_SLIDESHOW, SCREEN_MENU, SCREEN_PHOTOS, SCREEN_PHOTO_PREVIEW, SCREEN_DELETE_CONFIRM, SCREEN_SETTINGS, SCREEN_WIFI_KEYBOARD, SCREEN_WIFI_QR };
+enum FrameScreen { SCREEN_SLIDESHOW, SCREEN_MENU, SCREEN_PHOTOS, SCREEN_PHOTO_PREVIEW, SCREEN_DELETE_CONFIRM, SCREEN_SETTINGS, SCREEN_WIFI_KEYBOARD, SCREEN_WIFI_QR, SCREEN_COLOR_TEST };
 FrameScreen frameScreen = SCREEN_SLIDESHOW;
 unsigned long uiOpenedAt = 0;
 unsigned long screenOpenedAt = 0;
@@ -378,7 +610,7 @@ void drawButton(int x, int y, int w, int h,
   lcd.drawRoundRect(x, y, w, h, 12, white);
 
   lcd.setTextColor(white);
-  lcd.setTextSize(2);
+  setUIFont(2, true);
   lcd.drawString(label, x + 20, y + 30);
 }
 
@@ -393,7 +625,7 @@ void drawInterface() {
 
   // Header
   lcd.setTextColor(white);
-  lcd.setTextSize(3);
+  setUIFont(3, true);
   lcd.drawString("MY DIGITAL PHOTO FRAME", 35, 25);
 
   lcd.drawFastHLine(30, 80, 740, gray);
@@ -402,15 +634,15 @@ void drawInterface() {
   lcd.fillRoundRect(30, 105, 740, 200, 12, gray);
 
   lcd.setTextColor(white);
-  lcd.setTextSize(3);
+  setUIFont(3, true);
   lcd.drawString("PHOTO FRAME READY", 220, 165);
 
-  lcd.setTextSize(2);
+  setUIFont(2, true);
   lcd.drawString("Photo loading will be added next.", 190, 215);
 
   // Photo counter
   lcd.setTextColor(white);
-  lcd.setTextSize(2);
+  setUIFont(2, true);
 
   char photoText[40];
   sprintf(photoText, "Photo: %d", photoNumber);
@@ -429,7 +661,7 @@ void drawInterface() {
   drawButton(550, 360, 210, 75, "NEXT", blue);
 
   // SD card status
-  lcd.setTextSize(1);
+  setUIFont(1);
   lcd.setTextColor(sdCardReady ? green : white);
 
   lcd.drawString(
@@ -450,9 +682,11 @@ void drawBrightnessSettings();
 void drawWifiSettings();
 void drawWifiKeyboard();
 void drawWifiQRCode();
+void drawColorTestScreen();
 void returnToSlideshow();
 void deleteSelectedPhoto();
 void applyBrightness(int value);
+void showPhoto(int index, bool showLoader);
 
 void handleTouch(int x, int y) {
   Serial.printf("Touch: X=%d Y=%d\\n", x, y);
@@ -462,7 +696,7 @@ void handleTouch(int x, int y) {
       if (slideCount > 0) {
         drawNavigationPressFeedback(true);
         delay(90);
-        showPhoto(currentPhoto > 0 ? currentPhoto - 1 : slideCount - 1);
+        showPhoto(currentPhoto > 0 ? currentPhoto - 1 : slideCount - 1, true);
       }
     } else if (y >= 415 && y <= 480 && x >= 325 && x <= 475) {
       slideshowPaused = !slideshowPaused;
@@ -472,7 +706,7 @@ void handleTouch(int x, int y) {
       if (slideCount > 0) {
         drawNavigationPressFeedback(false);
         delay(90);
-        showPhoto((currentPhoto + 1) % slideCount);
+        showPhoto((currentPhoto + 1) % slideCount, true);
       }
     } else {
       frameScreen = SCREEN_MENU;
@@ -485,12 +719,20 @@ void handleTouch(int x, int y) {
 
   uiOpenedAt = millis();
   if (frameScreen == SCREEN_MENU) {
+    // Hidden diagnostic: tap the upper-left title area to open raw RGB565 test.
+    if (y < 104 && x < 150) { frameScreen=SCREEN_COLOR_TEST; drawColorTestScreen(); return; }
     if (y < 90 && x > 650) { returnToSlideshow(); return; }
-    if (y >= 175 && y <= 340) {
+    if (y >= 175 && y <= 365) {
       if (x < 300) { returnToSlideshow(); }
       else if (x < 510) { galleryPage=0; frameScreen=SCREEN_PHOTOS; drawPhotoGallery(); }
       else { frameScreen=SCREEN_SETTINGS; drawBrightnessSettings(); }
-    } else if (y > 350) returnToSlideshow();
+    } else if (y > 365) returnToSlideshow();
+    return;
+  }
+
+  if (frameScreen == SCREEN_COLOR_TEST) {
+    frameScreen=SCREEN_MENU;
+    drawMainMenu();
     return;
   }
 
@@ -498,8 +740,8 @@ void handleTouch(int x, int y) {
     if (y < 75 && x < 150) { frameScreen=SCREEN_MENU; drawMainMenu(); return; }
     if (y >= 405 && x < 260 && galleryPage > 0) { galleryPage--; drawPhotoGallery(); return; }
     if (y >= 405 && x > 540 && (galleryPage+1)*GALLERY_PAGE_SIZE < photoCount) { galleryPage++; drawPhotoGallery(); return; }
-    if (y >= 90 && y < 390) {
-      int row=(y-92)/48;
+    if (y >= 110 && y < 386) {
+      int row=(y-110)/46;
       int selected=galleryPage*GALLERY_PAGE_SIZE+row;
       if(row>=0 && row<GALLERY_PAGE_SIZE && selected<photoCount) {
         gallerySelectedPhoto=selected; frameScreen=SCREEN_PHOTO_PREVIEW; drawGalleryPreview(selected);
@@ -514,9 +756,9 @@ void handleTouch(int x, int y) {
       frameScreen=SCREEN_DELETE_CONFIRM;
       {
         DisplayFrameScope displayFrame;
-        lcd.fillRoundRect(150,145,500,190,16,lcd.color565(35,35,35));
+        lcd.fillRoundRect(150,145,500,190,16,displayColor565(35,35,35));
         lcd.drawRoundRect(150,145,500,190,16,white);
-        lcd.setTextColor(white); lcd.setTextSize(2);
+        lcd.setTextColor(white); setUIFont(2, true);
         lcd.drawString("DELETE THIS PHOTO?",265,185);
         lcd.fillRoundRect(205,250,160,55,10,green);
         lcd.fillRoundRect(435,250,160,55,10,blue);
@@ -585,7 +827,12 @@ void handleTouch(int x, int y) {
     }
 
     const char* rowsLetters[4]={"1234567890","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"};
-    const char* rowsSymbols[4]={"!@#$%^&*()","-_=+[]{}<>",";:'\\\",.?/`","\\\\|~^%&*"};
+  const char* rowsSymbols[4] = {
+    "!@#$%^&*()",
+    "-_=+[]{}<>",
+    ";:'.,?/~+",
+    "\\|~^%&*"
+  };
     const int rowY[4]={125,185,245,305};
     const int rowN[4]={10,10,9,7};
     for(int r=0;r<4;r++) {
@@ -625,7 +872,7 @@ void handleTouch(int x, int y) {
   }
 
   if (frameScreen == SCREEN_WIFI_QR) {
-    if (y >= 375 && y <= 460) {
+    if ((y < 85 && x < 160) || (y >= 375 && y <= 460)) {
       frameScreen=SCREEN_WIFI_KEYBOARD;
       wifiInputTarget=WIFI_INPUT_NONE;
       drawWifiSettings();
@@ -1027,6 +1274,8 @@ bool readJpegDimensions(const char* path, int &width, int &height) {
 
 
 void buildSlideSequence();
+bool isPortraitPhoto(int photoIndex);
+void readPhotoMetadata(const char *path);
 
 // Find every JPEG inside /photos
 void scanPhotos() {
@@ -1067,6 +1316,17 @@ void scanPhotos() {
 
   folder.close();
 
+  // Parse EXIF once per library scan. Slide transitions then use cached
+  // metadata instead of reopening and parsing each JPEG on every display.
+  for (int i = 0; i < photoCount; ++i) {
+    photoIsPortraitCache[i] = isPortraitPhoto(i);
+    readPhotoMetadata(photoFiles[i].c_str());
+    photoMetaDateCache[i] = photoMetaDateTime;
+    photoMetaCoordinatesCache[i] = photoMetaCoordinates;
+    photoMetaHasDateCache[i] = photoMetaHasDate;
+    photoMetaHasGPSCache[i] = photoMetaHasGPS;
+  }
+
   Serial.printf("Total photos found: %d\n", photoCount);
   buildSlideSequence();
 }
@@ -1087,11 +1347,18 @@ uint16_t blendControlColor(uint16_t foreground, uint16_t background) {
 }
 
 void drawTranslucentControlRect(int x, int y, int w, int h, uint16_t color) {
+  uint16_t *frame = displayFrameBuffersReady
+                      ? (uint16_t *)displayFrameBuffers[displayBackIndex] : nullptr;
+  if (!frame) {
+    for (int py = y; py < y + h; ++py)
+      for (int px = x; px < x + w; ++px)
+        lcd.drawPixel(px, py, blendControlColor(color, lcd.readPixel(px, py)));
+    return;
+  }
   for (int py = y; py < y + h; ++py) {
-    for (int px = x; px < x + w; ++px) {
-      uint16_t background = lcd.readPixel(px, py);
-      lcd.drawPixel(px, py, blendControlColor(color, background));
-    }
+    uint16_t *row = frame + (size_t)py * SCREEN_WIDTH + x;
+    for (int px = 0; px < w; ++px)
+      row[px] = blendControlColor(color, row[px]);
   }
 }
 
@@ -1113,8 +1380,14 @@ void drawTranslucentControlTriangle(int x1, int y1, int x2, int y2,
       int e3 = controlTriangleEdge(x3, y3, x1, y1, px, py);
       if ((e1 >= 0 && e2 >= 0 && e3 >= 0) ||
           (e1 <= 0 && e2 <= 0 && e3 <= 0)) {
-        uint16_t background = lcd.readPixel(px, py);
-        lcd.drawPixel(px, py, blendControlColor(color, background));
+        uint16_t *frame = displayFrameBuffersReady
+                            ? (uint16_t *)displayFrameBuffers[displayBackIndex] : nullptr;
+        if (frame) {
+          const size_t offset = (size_t)py * SCREEN_WIDTH + px;
+          frame[offset] = blendControlColor(color, frame[offset]);
+        } else {
+          lcd.drawPixel(px, py, blendControlColor(color, lcd.readPixel(px, py)));
+        }
       }
     }
   }
@@ -1124,9 +1397,9 @@ void drawTranslucentControlTriangle(int x1, int y1, int x2, int y2,
 // The transport icons are blended 50% with the image beneath them.
 void drawNavigationPressFeedback(bool previous) {
   DisplayFrameScope displayFrame;
-  const uint16_t pressFill = lcd.color565(35, 125, 88);
-  const uint16_t pressEdge = lcd.color565(255, 255, 255);
-  const uint16_t arrowColor = lcd.color565(255, 255, 255);
+  const uint16_t pressFill = displayColor565(184,133,48);
+  const uint16_t pressEdge = displayColor565(236, 190, 92);
+  const uint16_t arrowColor = displayColor565(255, 248, 230);
   const int buttonX = previous ? 88 : 612;
 
   // Brief filled highlight makes the touch register visibly before the
@@ -1152,19 +1425,12 @@ void drawPhotoControls() {
     lcd.pushImage(0, 420, SCREEN_WIDTH, 60,
                   currentSlideBuffer + (size_t)420 * SCREEN_WIDTH);
     if (currentPhoto >= 0 && currentPhoto < slideCount) {
-      if (slideIsLandscape[currentPhoto]) {
-        drawPhotoMetadata(slideLeft[currentPhoto], 0, SCREEN_WIDTH);
-      } else if (slideRight[currentPhoto] >= 0) {
-        drawPhotoMetadata(slideLeft[currentPhoto], 0, SCREEN_WIDTH / 2);
-        drawPhotoMetadata(slideRight[currentPhoto], SCREEN_WIDTH / 2, SCREEN_WIDTH / 2);
-      } else {
-        drawPhotoMetadata(slideLeft[currentPhoto], 0, SCREEN_WIDTH);
-      }
+      drawSlideMetadata(currentPhoto);
     }
   }
 
   // White symbols are blended 50% with the photo for a softer appearance.
-  const uint16_t controlColor = lcd.color565(248, 248, 248);
+  const uint16_t controlColor = displayColor565(248, 248, 248);
 
   // Previous: bar + filled left-facing triangle.
   drawTranslucentControlRect(118, 437, 3, 26, controlColor);
@@ -1206,7 +1472,7 @@ void buildSlideSequence() {
   slideCount = 0;
   int i = 0;
   while (i < photoCount && slideCount < MAX_SLIDES) {
-    if (!isPortraitPhoto(i)) {
+    if (!photoIsPortraitCache[i]) {
       slideLeft[slideCount] = i;
       slideRight[slideCount] = -1;
       slideIsLandscape[slideCount] = true;
@@ -1216,7 +1482,7 @@ void buildSlideSequence() {
     }
 
     int runStart = i;
-    while (i < photoCount && isPortraitPhoto(i)) i++;
+    while (i < photoCount && photoIsPortraitCache[i]) i++;
     int runLength = i - runStart;
 
     if (runLength == 1) {
@@ -1294,45 +1560,86 @@ bool drawJpegPathInRegion(const String &photoPath, int regionX, int regionWidth)
 
   int decodedWidth = sourceWidth / divisor;
   int decodedHeight = sourceHeight / divisor;
-  size_t bufferBytes = (size_t)targetWidth * targetHeight * sizeof(uint16_t);
-  renderBuffer = (uint16_t *)ps_malloc(bufferBytes);
-  if (!renderBuffer) {
-    Serial.printf("Could not allocate %u bytes for photo buffer.\n",
-                  (unsigned)bufferBytes);
-    jpeg.close(); file.close(); return false;
-  }
-  memset(renderBuffer, 0, bufferBytes);
-
+  const size_t bufferBytes = (size_t)targetWidth * targetHeight * sizeof(uint16_t);
   renderOriginX = regionX + (regionWidth - targetWidth) / 2;
   renderOriginY = (480 - targetHeight) / 2;
+
+  // Decode straight into the off-screen slide buffer whenever it exists.
+  // This removes a temporary full-size image allocation and a row-by-row copy.
+  bool renderBufferOwned = false;
+  if (nextSlideBuffer) {
+    renderBuffer = nextSlideBuffer +
+      (size_t)renderOriginY * SCREEN_WIDTH + renderOriginX;
+    renderBufferStride = SCREEN_WIDTH;
+  } else {
+    renderBuffer = (uint16_t *)ps_malloc(bufferBytes);
+    if (!renderBuffer) {
+      Serial.printf("Could not allocate %u bytes for photo buffer.\\n",
+                    (unsigned)bufferBytes);
+      jpeg.close(); file.close(); return false;
+    }
+    renderBufferOwned = true;
+    renderBufferStride = targetWidth;
+    memset(renderBuffer, 0, bufferBytes);
+  }
   decodedImageWidth = decodedWidth;
   decodedImageHeight = decodedHeight;
   renderOrientation = orientation;
   renderTargetWidth = targetWidth;
   renderTargetHeight = targetHeight;
+  if (renderXMapCapacity < (size_t)decodedWidth) {
+    if (renderXMap) free(renderXMap);
+    renderXMap = (uint16_t *)ps_malloc((size_t)decodedWidth * sizeof(uint16_t));
+    renderXMapCapacity = renderXMap ? (size_t)decodedWidth : 0;
+  }
+  if (renderYMapCapacity < (size_t)decodedHeight) {
+    if (renderYMap) free(renderYMap);
+    renderYMap = (uint16_t *)ps_malloc((size_t)decodedHeight * sizeof(uint16_t));
+    renderYMapCapacity = renderYMap ? (size_t)decodedHeight : 0;
+  }
+  if (renderXMap && renderYMap) {
+    // JPEGDEC's scale option reduces the callback coordinates. Map using the
+    // decoded dimensions, not the original JPEG dimensions; otherwise a 1/8
+    // decode is incorrectly reduced to roughly 1/8 of the target image size.
+    if (!swapsAxes) {
+      for (int x = 0; x < decodedWidth; ++x) {
+        int ox = (orientation == 2 || orientation == 3) ? decodedWidth - 1 - x : x;
+        renderXMap[x] = (uint16_t)((int64_t)ox * targetWidth / decodedWidth);
+      }
+      for (int y = 0; y < decodedHeight; ++y) {
+        int oy = (orientation == 3 || orientation == 4) ? decodedHeight - 1 - y : y;
+        renderYMap[y] = (uint16_t)((int64_t)oy * targetHeight / decodedHeight);
+      }
+    } else {
+      for (int x = 0; x < decodedWidth; ++x) {
+        int oy = (orientation == 7 || orientation == 8) ? decodedWidth - 1 - x : x;
+        renderXMap[x] = (uint16_t)((int64_t)oy * targetHeight / decodedWidth);
+      }
+      for (int y = 0; y < decodedHeight; ++y) {
+        int ox = (orientation == 6 || orientation == 7) ? decodedHeight - 1 - y : y;
+        renderYMap[y] = (uint16_t)((int64_t)ox * targetWidth / decodedHeight);
+      }
+    }
+  } else {
+    if (renderXMap) { free(renderXMap); renderXMap = nullptr; }
+    if (renderYMap) { free(renderYMap); renderYMap = nullptr; }
+    Serial.println("JPEG map allocation failed; using fallback transform.");
+  }
 
   Serial.printf("JPEG: source %d x %d, EXIF %d; output %d x %d at %d,%d (decode 1/%d)\n",
                 sourceWidth, sourceHeight, orientation,
                 targetWidth, targetHeight, renderOriginX, renderOriginY, divisor);
-
+  const uint32_t decodeStarted = millis();
   bool success = jpeg.decode(renderOriginX, renderOriginY, options);
+  Serial.printf("JPEG decode completed in %lu ms.\n", (unsigned long)(millis() - decodeStarted));
   jpeg.close();
   file.close();
-
-  if (success && nextSlideBuffer) {
-    // Compose into the off-screen slide. Both portraits are ready before
-    // the display changes, eliminating the staggered left/right redraw.
-    for (int row = 0; row < targetHeight; row++) {
-      uint16_t *destination = nextSlideBuffer +
-        (renderOriginY + row) * SCREEN_WIDTH + renderOriginX;
-      const uint16_t *source = renderBuffer + row * targetWidth;
-      memcpy(destination, source, (size_t)targetWidth * sizeof(uint16_t));
-    }
-  } else if (success) {
+  if (success && !nextSlideBuffer) {
     lcd.pushImage(renderOriginX, renderOriginY, targetWidth, targetHeight, renderBuffer);
   }
-  free(renderBuffer);
+  if (renderBufferOwned) free(renderBuffer);
   renderBuffer = nullptr;
+  renderBufferStride = 0;
   return success;
 }
 
@@ -1390,11 +1697,6 @@ bool playStartupAnimation() {
 // ==================================================
 // EXIF DATE/TIME AND GPS METADATA
 // ==================================================
-
-String photoMetaDateTime;
-String photoMetaCoordinates;
-bool photoMetaHasDate = false;
-bool photoMetaHasGPS = false;
 
 uint16_t exifU16(File &file, uint32_t offset, bool littleEndian) {
   if (!file.seek(offset)) return 0;
@@ -1564,28 +1866,21 @@ void readPhotoMetadata(const char *path) {
 }
 
 void drawPhotoMetadata(int photoIndex, int regionX, int regionWidth) {
-  DisplayFrameScope displayFrame;
   if (photoIndex < 0 || photoIndex >= photoCount) return;
-  readPhotoMetadata(photoFiles[photoIndex].c_str());
-  if (!photoMetaHasDate && !photoMetaHasGPS) return;
-
+  if (!photoMetaHasDateCache[photoIndex] && !photoMetaHasGPSCache[photoIndex]) return;
   String line;
-  if (photoMetaHasDate) {
-    // EXIF format: YYYY:MM:DD HH:MM:SS
-    line = photoMetaDateTime.substring(0, 4) + "-" +
-           photoMetaDateTime.substring(5, 7) + "-" +
-           photoMetaDateTime.substring(8, 10) + "  " +
-           photoMetaDateTime.substring(11, 16);
+  if (photoMetaHasDateCache[photoIndex]) {
+    const String &date = photoMetaDateCache[photoIndex];
+    line = date.substring(0, 4) + "-" + date.substring(5, 7) + "-" +
+           date.substring(8, 10) + "  " + date.substring(11, 16);
   }
-  if (photoMetaHasGPS) {
+  if (photoMetaHasGPSCache[photoIndex]) {
     if (line.length()) line += "  |  ";
-    line += photoMetaCoordinates;
+    line += photoMetaCoordinatesCache[photoIndex];
   }
-
-  lcd.setTextSize(1);
+  setUIFont(1);
   lcd.setTextDatum(TL_DATUM);
-  int x = regionX + 12;
-  int y = 466;
+  const int x = regionX + 12, y = 466;
   lcd.setTextColor(TFT_BLACK);
   lcd.drawString(line, x + 1, y + 1);
   lcd.setTextColor(TFT_WHITE);
@@ -1593,20 +1888,37 @@ void drawPhotoMetadata(int photoIndex, int regionX, int regionWidth) {
   lcd.setTextDatum(TL_DATUM);
 }
 
+void drawSlideMetadata(int slideIndex) {
+  if (slideIndex < 0 || slideIndex >= slideCount) return;
+  const int left = slideLeft[slideIndex], right = slideRight[slideIndex];
+  if (left < 0 || left >= photoCount) return;
+  const bool leftHas = photoMetaHasDateCache[left] || photoMetaHasGPSCache[left];
+  const bool rightHas = right >= 0 && right < photoCount &&
+                        (photoMetaHasDateCache[right] || photoMetaHasGPSCache[right]);
+  if (!leftHas && !rightHas) return;
+  DisplayFrameScope frame;
+  if (slideIsLandscape[slideIndex] || right < 0)
+    drawPhotoMetadata(left, 0, SCREEN_WIDTH);
+  else {
+    drawPhotoMetadata(left, 0, SCREEN_WIDTH / 2);
+    drawPhotoMetadata(right, SCREEN_WIDTH / 2, SCREEN_WIDTH / 2);
+  }
+}
+
 // Display the selected slideshow state.
-void showPhoto(int index) {
-  DisplayFrameScope displayFrame;
+void showPhoto(int index, bool showLoader = false) {
+  const uint32_t photoStarted = millis();
   if (slideCount == 0) {
     lcd.fillScreen(black);
     lcd.setTextColor(white);
-    lcd.setTextSize(3);
+    setUIFont(3, true);
     lcd.drawString("NO PHOTOS FOUND", 240, 200);
     return;
   }
   if (index < 0 || index >= slideCount) return;
 
   if (!allocateSlideBuffers()) {
-    Serial.println("Transition buffers unavailable; using direct rendering.");
+    Serial.println("Slideshow buffers unavailable; using direct rendering.");
     currentPhoto = index;
     photoNumber = currentPhoto + 1;
     lcd.fillScreen(black);
@@ -1620,20 +1932,15 @@ void showPhoto(int index) {
     } else {
       directSuccess = drawPhotoInRegion(slideLeft[index], 0, SCREEN_WIDTH);
     }
-    if (slideIsLandscape[index]) {
-      drawPhotoMetadata(slideLeft[index], 0, SCREEN_WIDTH);
-    } else if (slideRight[index] >= 0) {
-      drawPhotoMetadata(slideLeft[index], 0, SCREEN_WIDTH / 2);
-      drawPhotoMetadata(slideRight[index], SCREEN_WIDTH / 2, SCREEN_WIDTH / 2);
-    } else {
-      drawPhotoMetadata(slideLeft[index], 0, SCREEN_WIDTH);
-    }
+    drawSlideMetadata(index);
     drawPhotoControls();
     lastSlideChange = millis();
     return;
   }
 
-  // Decode the complete next slide off-screen while the current photo stays up.
+  // Show the Boxer loader only for a photo change initiated by a touch
+  // on Previous or Next. Automatic slideshow advances load silently.
+  if (showLoader) beginPuppyLoader();
   const size_t frameBytes = (size_t)SCREEN_WIDTH * PHOTO_AREA_HEIGHT * sizeof(uint16_t);
   memset(nextSlideBuffer, 0, frameBytes);
   bool success = true;
@@ -1648,37 +1955,36 @@ void showPhoto(int index) {
     success = drawPhotoInRegion(slideLeft[index], 0, SCREEN_WIDTH);
   }
 
-  if (success) {
-    if (!slideBufferReady) {
-      lcd.pushImage(0, 0, SCREEN_WIDTH, PHOTO_AREA_HEIGHT, nextSlideBuffer);
-    } else {
-      // Present the fully decoded slide in one update to avoid visible
-      // tearing/twitching from multiple unsynchronized full-screen fade passes.
-      lcd.pushImage(0, 0, SCREEN_WIDTH, PHOTO_AREA_HEIGHT, nextSlideBuffer);
-    }
-    memcpy(currentSlideBuffer, nextSlideBuffer, frameBytes);
-    slideBufferReady = true;
-    currentPhoto = index;
-    photoNumber = currentPhoto + 1;
+  if (showLoader) endPuppyLoader(!success);
 
-    // Metadata is drawn over the completed frame. Portraits each get their
-    // own date/GPS line; no network lookup or location service is used.
-    if (slideIsLandscape[index]) {
-      drawPhotoMetadata(slideLeft[index], 0, SCREEN_WIDTH);
-    } else if (slideRight[index] >= 0) {
-      drawPhotoMetadata(slideLeft[index], 0, SCREEN_WIDTH / 2);
-      drawPhotoMetadata(slideRight[index], SCREEN_WIDTH / 2, SCREEN_WIDTH / 2);
-    } else {
-      drawPhotoMetadata(slideLeft[index], 0, SCREEN_WIDTH);
+  if (success) {
+    {
+      DisplayFrameScope displayFrame;
+      // Present the fully decoded slide in one framebuffer update.
+      lcd.pushImage(0, 0, SCREEN_WIDTH, PHOTO_AREA_HEIGHT, nextSlideBuffer);
+
+      // The old current buffer becomes the next decode target. Swapping
+      // pointers replaces a 768 KB memcpy on every successful transition.
+      uint16_t *previousCurrent = currentSlideBuffer;
+      currentSlideBuffer = nextSlideBuffer;
+      nextSlideBuffer = previousCurrent;
+      slideBufferReady = true;
+      currentPhoto = index;
+      photoNumber = currentPhoto + 1;
+
+      // Nested scopes are balanced by begin/endDisplayFrame; controls,
+      // metadata, and the photo are committed in this single VSYNC swap.
+      drawPhotoControls();
     }
   } else {
     Serial.println("New slide failed to decode; keeping previous slide visible.");
+    drawPhotoControls();
   }
-
-  drawPhotoControls();
-  Serial.printf("Slideshow state %d of %d | %s\n",
+  Serial.printf("Slideshow state %d of %d | %s | total %lu ms | heap %u | PSRAM %u\n",
                 currentPhoto + 1, slideCount,
-                success ? "JPEG decoded successfully." : "JPEG decoding failed.");
+                success ? "JPEG decoded successfully." : "JPEG decoding failed.",
+                (unsigned long)(millis() - photoStarted),
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
   lastSlideChange = millis();
 }
 
@@ -1699,240 +2005,294 @@ void returnToSlideshow() {
   // Restore the unmodified photo underneath the temporary menu overlay.
   if(slideBufferReady && currentSlideBuffer) {
     lcd.pushImage(0,0,SCREEN_WIDTH,PHOTO_AREA_HEIGHT,currentSlideBuffer);
-    if(currentPhoto>=0 && currentPhoto<slideCount) {
-      if(slideIsLandscape[currentPhoto]) drawPhotoMetadata(slideLeft[currentPhoto],0,SCREEN_WIDTH);
-      else if(slideRight[currentPhoto]>=0) {
-        drawPhotoMetadata(slideLeft[currentPhoto],0,SCREEN_WIDTH/2);
-        drawPhotoMetadata(slideRight[currentPhoto],SCREEN_WIDTH/2,SCREEN_WIDTH/2);
-      } else drawPhotoMetadata(slideLeft[currentPhoto],0,SCREEN_WIDTH);
-    }
+    // drawPhotoControls() redraws the cached metadata and transport icons.
   }
   drawPhotoControls();
 }
 
 void drawMainMenu() {
   DisplayFrameScope displayFrame;
-  lcd.fillRoundRect(105,105,590,275,18,lcd.color565(24,29,34));
-  lcd.drawRoundRect(105,105,590,275,18,white);
-  lcd.setTextColor(white); lcd.setTextSize(3);
-  lcd.drawString("PHOTO FRAME",270,125);
-  const int xs[3]={135,317,499};
-  const char* labels[3]={"SLIDESHOW","PHOTOS","SETTINGS"};
-  const char* symbols[3]={">","#","*"};
-  for(int i=0;i<3;i++){
-    lcd.fillRoundRect(xs[i],205,165,115,12,lcd.color565(48,57,64));
-    lcd.drawRoundRect(xs[i],205,165,115,12,white);
-    lcd.setTextSize(3); lcd.drawString(symbols[i],xs[i]+73,225);
-    lcd.setTextSize(1); lcd.drawString(labels[i],xs[i]+45,287);
+  const uint16_t bg=displayColor565(239,234,220);
+  const uint16_t forest=displayColor565(20,58,43);
+  const uint16_t forest2=displayColor565(34,76,55);
+  const uint16_t gold=displayColor565(202,156,61);
+  const uint16_t ivory=displayColor565(255,250,239);
+  const uint16_t ink=displayColor565(30,42,34);
+  const uint16_t muted=displayColor565(82,88,77);
+
+  lcd.fillScreen(bg);
+  lcd.fillRect(0,0,800,104,forest);
+  lcd.fillRect(0,100,800,4,gold);
+  lcd.setTextColor(ivory); setUIFont(3,true);
+  lcd.drawString("PHOTO FRAME",42,20);
+  lcd.setTextColor(displayColor565(235,218,176)); setUIFont(1);
+  lcd.drawString("YOUR FAMILY. YOUR MOMENTS. ALWAYS IN VIEW.",44,66);
+
+  lcd.setTextColor(ink); setUIFont(2,true);
+  lcd.drawString("What would you like to do?",42,128);
+  lcd.setTextColor(muted); setUIFont(1);
+  lcd.drawString("Choose one of the options below.",44,157);
+
+  const int xs[3]={38,300,562};
+  const char* titles[3]={"SLIDESHOW","PHOTO LIBRARY","SETTINGS"};
+  const char* lines1[3]={"View your pictures","Browse and remove","Brightness and Wi-Fi"};
+  const char* lines2[3]={"Previous and next","photos on the frame","Change preferences"};
+  const char* marks[3]={"PLAY","PHOTOS","SETUP"};
+  for(int i=0;i<3;i++) {
+    int x=xs[i];
+    lcd.fillRoundRect(x+3,197,200,166,15,displayColor565(215,207,188));
+    lcd.fillRoundRect(x,192,200,166,15,ivory);
+    lcd.drawRoundRect(x,192,200,166,15,gold);
+    lcd.fillRoundRect(x,192,200,9,4,gold);
+    lcd.fillCircle(x+100,242,29,forest);
+    lcd.setTextColor(displayColor565(255,248,230)); setUIFont(1,true);
+    lcd.drawString(marks[i],x+100-lcd.textWidth(marks[i])/2,235);
+    lcd.setTextColor(forest); setUIFont(2,true);
+    lcd.drawString(titles[i],x+18,285);
+    lcd.setTextColor(muted); setUIFont(1);
+    lcd.drawString(lines1[i],x+18,316);
+    lcd.drawString(lines2[i],x+18,334);
   }
-  lcd.setTextSize(1);
-  lcd.drawString("Menu closes after 15 seconds",300,350);
-  lcd.drawString("X",660,120);
+  lcd.setTextColor(muted); setUIFont(1);
+  lcd.drawString("Tap a card to continue. This menu closes automatically.",42,405);
+  lcd.fillRoundRect(42,438,716,3,2,gold);
 }
 
+void drawColorTestScreen() {
+  DisplayFrameScope displayFrame;
+
+  // Raw RGB565 constants: deliberately bypass displayColor565().
+  // These blocks isolate the panel/LovyanGFX graphics path from the UI correction helper.
+  const uint16_t rawBlack = 0x0000;
+  const uint16_t rawWhite = 0xFFFF;
+  const uint16_t rawRed   = 0xF800;
+  const uint16_t rawGreen = 0x07E0;
+  const uint16_t rawBlue  = 0x001F;
+  const uint16_t rawCream = 0xF75B; // RGB(244, 235, 216)
+
+  lcd.fillScreen(rawWhite);
+  lcd.fillRect(0,0,800,72,rawBlack);
+  lcd.setTextColor(rawWhite); setUIFont(3,true);
+  lcd.drawString("RAW RGB565 TEST",24,18);
+
+  const int xs[3]={24,278,532};
+  const int ys[2]={100,260};
+  const char* names[6]={"RED  (F800)","GREEN  (07E0)","BLUE  (001F)","WHITE  (FFFF)","BLACK  (0000)","CREAM  (F75B)"};
+  const uint16_t colors[6]={rawRed,rawGreen,rawBlue,rawWhite,rawBlack,rawCream};
+  for(int i=0;i<6;i++) {
+    int x=xs[i%3], y=ys[i/3];
+    lcd.fillRect(x,y,244,132,colors[i]);
+    lcd.drawRect(x,y,244,132,rawBlack);
+    lcd.setTextColor((i==0||i==1||i==2||i==4)?rawWhite:rawBlack);
+    setUIFont(2,true);
+    lcd.drawString(names[i],x+12,y+52);
+  }
+  lcd.setTextColor(rawBlack); setUIFont(1);
+  lcd.drawString("Compare each block with its printed color name.",24,415);
+  lcd.drawString("Tap anywhere to return to the menu.",24,445);
+}
 void drawPhotoGallery() {
   DisplayFrameScope displayFrame;
-  lcd.fillScreen(black); lcd.setTextColor(white); lcd.setTextSize(3);
-  lcd.drawString("PHOTOS",300,20); lcd.setTextSize(1); lcd.drawString("< BACK",25,35);
-  lcd.drawFastHLine(25,75,750,gray);
-  if(photoCount==0){lcd.setTextSize(2);lcd.drawString("No photos found on SD card.",210,210);}
-  for(int i=0;i<GALLERY_PAGE_SIZE;i++){
-    int p=galleryPage*GALLERY_PAGE_SIZE+i; if(p>=photoCount) break;
-    int y=92+i*48;
-    lcd.fillRoundRect(35,y,730,40,7,lcd.color565(38,44,50));
-    lcd.setTextColor(white);lcd.setTextSize(2);
-    String label=String(p+1)+".  "+photoFiles[p];
-    if(label.length()>52) label=label.substring(0,49)+"...";
-    lcd.drawString(label,52,y+11); lcd.drawString("VIEW >",670,y+11);
+  const uint16_t bg=displayColor565(239,234,220), forest=displayColor565(20,58,43);
+  const uint16_t ivory=displayColor565(255,250,239), ink=displayColor565(30,42,34);
+  const uint16_t muted=displayColor565(82,88,77), gold=displayColor565(202,156,61);
+  lcd.fillScreen(bg);
+  lcd.fillRect(0,0,800,82,forest); lcd.fillRect(0,79,800,3,gold);
+  lcd.fillRoundRect(22,17,128,48,9,displayColor565(34,76,55));
+  lcd.setTextColor(ivory); setUIFont(1,true); lcd.drawString("<  BACK",55,34);
+  lcd.setTextColor(ivory); setUIFont(3,true); lcd.drawString("PHOTO LIBRARY",245,21);
+  lcd.setTextColor(ink); setUIFont(1);
+  lcd.drawString("Select a photo to preview it. You can delete photos from the preview screen.",34,91);
+  if(photoCount==0) {
+    lcd.fillRoundRect(65,160,670,160,14,ivory);
+    lcd.drawRoundRect(65,160,670,160,14,gold);
+    lcd.setTextColor(forest); setUIFont(2,true); lcd.drawString("YOUR LIBRARY IS EMPTY",240,205);
+    lcd.setTextColor(muted); setUIFont(1); lcd.drawString("Upload pictures from a phone or computer using the frame's website.",145,245);
   }
-  int pages=(photoCount+GALLERY_PAGE_SIZE-1)/GALLERY_PAGE_SIZE;
-  char pageText[48];sprintf(pageText,"PAGE %d / %d     %d PHOTOS",galleryPage+1,pages?pages:1,photoCount);
-  lcd.setTextSize(1);lcd.drawString(pageText,325,410);
-  if(galleryPage>0)lcd.drawString("< PREVIOUS",45,445);
-  if((galleryPage+1)*GALLERY_PAGE_SIZE<photoCount)lcd.drawString("NEXT >",680,445);
+  for(int i=0;i<GALLERY_PAGE_SIZE;i++) {
+    int p=galleryPage*GALLERY_PAGE_SIZE+i; if(p>=photoCount) break;
+    int y=112+i*46;
+    lcd.fillRoundRect(28,y+2,744,40,8,displayColor565(215,207,188));
+    lcd.fillRoundRect(26,y,744,40,8,ivory);
+    lcd.drawRoundRect(26,y,744,40,8,displayColor565(190,177,148));
+    lcd.fillRoundRect(26,y,7,40,3,gold);
+    lcd.setTextColor(ink); setUIFont(2,true);
+    String label=String(p+1)+".  "+photoFiles[p];
+    if(label.length()>55) label=label.substring(0,52)+"...";
+    lcd.drawString(label,46,y+11);
+    lcd.fillRoundRect(665,y+5,92,30,7,forest);
+    lcd.setTextColor(ivory); setUIFont(1,true); lcd.drawString("VIEW",694,y+13);
+  }
+  int pages=(photoCount+GALLERY_PAGE_SIZE-1)/GALLERY_PAGE_SIZE; char pageText[48];
+  sprintf(pageText,"PAGE %d OF %d     %d PHOTOS",galleryPage+1,pages?pages:1,photoCount);
+  lcd.setTextColor(muted); setUIFont(1); lcd.drawString(pageText,320,402);
+  if(galleryPage>0) { lcd.fillRoundRect(25,430,160,40,8,forest); lcd.setTextColor(ivory); lcd.drawString("< PREVIOUS",54,443); }
+  if((galleryPage+1)*GALLERY_PAGE_SIZE<photoCount) { lcd.fillRoundRect(615,430,160,40,8,forest); lcd.setTextColor(ivory); lcd.drawString("NEXT >",665,443); }
 }
 
 void drawGalleryPreview(int photoIndex) {
-  DisplayFrameScope displayFrame;
   if(photoIndex<0||photoIndex>=photoCount){frameScreen=SCREEN_PHOTOS;drawPhotoGallery();return;}
   if(!nextSlideBuffer&&!allocateSlideBuffers()){
-    lcd.fillScreen(black);lcd.setTextColor(white);lcd.drawString("Not enough memory to preview.",200,220);return;
+    lcd.fillScreen(displayColor565(239,234,220)); lcd.setTextColor(displayColor565(30,42,34));
+    setUIFont(2,true); lcd.drawString("Not enough memory to preview.",200,220); return;
   }
   size_t bytes=(size_t)SCREEN_WIDTH*PHOTO_AREA_HEIGHT*sizeof(uint16_t);
-  memset(nextSlideBuffer,0,bytes);lcd.fillScreen(black);
-  if(drawPhotoInRegion(photoIndex,0,SCREEN_WIDTH)){
-    lcd.pushImage(0,0,SCREEN_WIDTH,PHOTO_AREA_HEIGHT,nextSlideBuffer);
-    drawPhotoMetadata(photoIndex,0,SCREEN_WIDTH);
+  memset(nextSlideBuffer,0,bytes);
+  beginPuppyLoader();
+  bool previewLoaded=drawPhotoInRegion(photoIndex,0,SCREEN_WIDTH);
+  endPuppyLoader(!previewLoaded);
+  {
+    DisplayFrameScope displayFrame;
+    const uint16_t forest=displayColor565(20,58,43), ivory=displayColor565(255,250,239);
+    const uint16_t bg=displayColor565(239,234,220), gold=displayColor565(202,156,61);
+    if(previewLoaded) {
+      lcd.pushImage(0,0,SCREEN_WIDTH,PHOTO_AREA_HEIGHT,nextSlideBuffer);
+      drawPhotoMetadata(photoIndex,0,SCREEN_WIDTH);
+    } else {
+      lcd.fillScreen(bg); lcd.setTextColor(displayColor565(30,42,34)); setUIFont(2,true);
+      lcd.drawString("Could not load this photo.",210,220);
+    }
+    lcd.fillRect(0,0,SCREEN_WIDTH,58,forest); lcd.fillRect(0,56,SCREEN_WIDTH,2,gold);
+    lcd.setTextColor(ivory); setUIFont(1,true); lcd.drawString("<  PHOTO LIBRARY",20,21);
+    String name=photoFiles[photoIndex]; if(name.length()>58) name=name.substring(0,55)+"...";
+    setUIFont(1); lcd.drawString(name,275,22);
+    lcd.fillRect(0,PHOTO_AREA_HEIGHT,SCREEN_WIDTH,SCREEN_HEIGHT-PHOTO_AREA_HEIGHT,bg);
+    lcd.fillRoundRect(25,405,180,55,10,forest); lcd.drawRoundRect(25,405,180,55,10,gold);
+    lcd.fillRoundRect(595,405,180,55,10,displayColor565(112,55,39)); lcd.drawRoundRect(595,405,180,55,10,gold);
+    lcd.setTextColor(ivory); setUIFont(2,true); lcd.drawString("BACK",85,423); lcd.drawString("DELETE",640,423);
   }
-  lcd.fillRect(0,0,SCREEN_WIDTH,58,lcd.color565(15,18,22));
-  lcd.setTextColor(white);lcd.setTextSize(2);lcd.drawString("< PHOTOS",20,18);
-  String name=photoFiles[photoIndex];if(name.length()>65)name=name.substring(0,62)+"...";
-  lcd.setTextSize(1);lcd.drawString(name,210,25);
-  lcd.fillRoundRect(25,405,180,55,9,lcd.color565(45,55,65));
-  lcd.fillRoundRect(595,405,180,55,9,lcd.color565(135,35,35));
-  lcd.setTextSize(2);lcd.drawString("BACK",85,423);lcd.drawString("DELETE",640,423);
 }
 
 void drawBrightnessSettings() {
   DisplayFrameScope displayFrame;
-  lcd.fillScreen(lcd.color565(18,22,27));lcd.setTextColor(white);lcd.setTextSize(3);
-  lcd.drawString("DISPLAY SETTINGS",205,35);lcd.setTextSize(2);lcd.drawString("< BACK",25,45);
-  lcd.drawString("BACKLIGHT BRIGHTNESS",235,155);
-  lcd.fillRoundRect(90,220,620,18,9,lcd.color565(65,70,76));
-  int w=map(backlightBrightness,0,255,0,620);
-  if(w>0)lcd.fillRoundRect(90,220,w,18,9,blue);
-  lcd.fillCircle(90+w,229,15,white);
-  char pct[16];sprintf(pct,"%d%%",(backlightBrightness*100)/255);
-  lcd.setTextSize(2);lcd.drawString("DIM",90,270);lcd.drawString("BRIGHT",650,270);
-  lcd.drawString(pct,375,315);lcd.setTextSize(1);
-  lcd.drawString("Touch the slider to adjust brightness.",275,375);
-  lcd.drawString("Changes are saved automatically.",305,305);
-
-  // Dedicated, high-visibility Wi-Fi entry point, kept clear of the
-  // brightness slider and positioned comfortably inside the touch area.
-  lcd.fillRoundRect(175,350,450,68,12,blue);
-  lcd.drawRoundRect(175,350,450,68,12,white);
-  lcd.setTextColor(white); lcd.setTextSize(2);
-  lcd.drawString("WI-FI NETWORK SETTINGS",235,373);
-  lcd.setTextSize(1);
-  lcd.drawString("Configure network name, password and automatic IP",220,430);
+  const uint16_t bg=displayColor565(239,234,220), forest=displayColor565(20,58,43);
+  const uint16_t ivory=displayColor565(255,250,239), ink=displayColor565(30,42,34);
+  const uint16_t muted=displayColor565(82,88,77), gold=displayColor565(202,156,61);
+  lcd.fillScreen(bg); lcd.fillRect(0,0,800,82,forest); lcd.fillRect(0,79,800,3,gold);
+  lcd.fillRoundRect(22,17,128,48,9,displayColor565(34,76,55));
+  lcd.setTextColor(ivory); setUIFont(1,true); lcd.drawString("<  BACK",55,34);
+  lcd.setTextColor(ivory); setUIFont(3,true); lcd.drawString("DISPLAY SETTINGS",220,21);
+  lcd.fillRoundRect(55,112,690,205,16,ivory); lcd.drawRoundRect(55,112,690,205,16,gold);
+  lcd.setTextColor(forest); setUIFont(2,true); lcd.drawString("SCREEN BRIGHTNESS",88,139);
+  lcd.setTextColor(muted); setUIFont(1); lcd.drawString("Touch the bar to adjust how bright the screen appears.",88,174);
+  lcd.fillRoundRect(92,224,616,16,8,displayColor565(190,177,148));
+  int w=map(backlightBrightness,0,255,0,616);
+  if(w>0) lcd.fillRoundRect(92,224,w,16,8,forest);
+  lcd.fillCircle(92+w,232,20,ivory); lcd.fillCircle(92+w,232,12,gold);
+  char pct[16]; sprintf(pct,"%d%%",(backlightBrightness*100)/255);
+  lcd.setTextColor(forest); setUIFont(2,true); lcd.drawString("DIM",92,265); lcd.drawString("BRIGHT",650,265);
+  lcd.setTextColor(ink); setUIFont(2,true); lcd.drawString(pct,375,285);
+  lcd.fillRoundRect(105,345,590,76,13,forest);
+  lcd.drawRoundRect(105,345,590,76,13,gold);
+  lcd.setTextColor(ivory); setUIFont(2,true); lcd.drawString("WI-FI & WEBSITE SETTINGS",225,362);
+  setUIFont(1); lcd.drawString("Connect your frame and get its photo-upload QR code",225,392);
 } 
 
 void drawWifiSettings() {
   DisplayFrameScope displayFrame;
-  lcd.fillScreen(lcd.color565(18,22,27));
-  lcd.setTextColor(white); lcd.setTextSize(3);
-  lcd.drawString("WI-FI SETTINGS",250,22);
-  lcd.setTextSize(2); lcd.drawString("< BACK",25,35);
-
-  lcd.setTextSize(1); lcd.setTextColor(lcd.color565(180,190,200));
-  lcd.drawString("NETWORK NAME (SSID)",70,95);
-  lcd.drawRoundRect(65,115,670,62,10,white);
-  lcd.setTextSize(2); lcd.setTextColor(white);
-  String ssidLabel=wifiSSID.length()?wifiSSID:"Tap to enter network name";
-  if(ssidLabel.length()>35) ssidLabel=ssidLabel.substring(0,32)+"...";
-  lcd.drawString(ssidLabel,85,135);
-
-  lcd.setTextSize(1); lcd.setTextColor(lcd.color565(180,190,200));
-  lcd.drawString("PASSWORD",70,190);
-  lcd.drawRoundRect(65,210,670,62,10,white);
-  lcd.setTextSize(2); lcd.setTextColor(white);
-  String masked="";
-  for(size_t i=0;i<wifiPassword.length();i++) masked+="*";
-  lcd.drawString(wifiPassword.length()?masked:"Tap to enter password",85,230);
-
-  lcd.setTextSize(2);
-  lcd.drawString("IP ADDRESS: AUTOMATIC (DHCP)",95,300);
-  lcd.setTextSize(1);
-  lcd.drawString("The router assigns the frame an IP address automatically.",95,330);
-
-  lcd.fillRoundRect(175,365,255,58,10,green);
-  lcd.setTextSize(2); lcd.drawString("SAVE & CONNECT",195,383);
-  if (wifiConnected && webServerStarted) {
-    lcd.fillRoundRect(455,365,245,58,10,blue);
-    lcd.drawRoundRect(455,365,245,58,10,white);
-    lcd.setTextSize(2); lcd.drawString("SHOW QR CODE",485,383);
+  const uint16_t bg=displayColor565(239,234,220), forest=displayColor565(20,58,43);
+  const uint16_t ivory=displayColor565(255,250,239), ink=displayColor565(30,42,34);
+  const uint16_t muted=displayColor565(82,88,77), gold=displayColor565(202,156,61);
+  lcd.fillScreen(bg); lcd.fillRect(0,0,800,82,forest); lcd.fillRect(0,79,800,3,gold);
+  lcd.fillRoundRect(22,17,128,48,9,displayColor565(34,76,55));
+  lcd.setTextColor(ivory); setUIFont(1,true); lcd.drawString("<  BACK",55,34);
+  lcd.setTextColor(ivory); setUIFont(3,true); lcd.drawString("WI-FI & WEBSITE",225,21);
+  lcd.setTextColor(ink); setUIFont(1,true); lcd.drawString("NETWORK NAME",62,101);
+  lcd.fillRoundRect(55,120,690,58,10,ivory); lcd.drawRoundRect(55,120,690,58,10,displayColor565(190,177,148));
+  setUIFont(2,true); String ssidLabel=wifiSSID.length()?wifiSSID:"Tap here to enter your Wi-Fi name";
+  if(ssidLabel.length()>42) ssidLabel=ssidLabel.substring(0,39)+"...";
+  lcd.setTextColor(wifiSSID.length()?ink:muted); lcd.drawString(ssidLabel,76,139);
+  lcd.setTextColor(ink); setUIFont(1,true); lcd.drawString("PASSWORD",62,190);
+  lcd.fillRoundRect(55,209,690,58,10,ivory); lcd.drawRoundRect(55,209,690,58,10,displayColor565(190,177,148));
+  String masked=""; for(size_t i=0;i<wifiPassword.length();i++) masked+="*";
+  setUIFont(2,true); lcd.setTextColor(wifiPassword.length()?ink:muted);
+  lcd.drawString(wifiPassword.length()?masked:"Tap here to enter your Wi-Fi password",76,228);
+  lcd.fillRoundRect(55,284,690,49,9,displayColor565(230,224,208));
+  lcd.setTextColor(forest); setUIFont(1,true); lcd.drawString("NETWORK ADDRESS",74,300);
+  lcd.setTextColor(ink); lcd.drawString("Automatic setup (DHCP)",270,300);
+  lcd.fillRoundRect(55,350,320,62,11,forest); lcd.drawRoundRect(55,350,320,62,11,gold);
+  lcd.setTextColor(ivory); setUIFont(2,true); lcd.drawString("SAVE & CONNECT",126,371);
+  if(wifiConnected && webServerStarted) {
+    lcd.fillRoundRect(395,350,350,62,11,displayColor565(34,76,55));
+    lcd.drawRoundRect(395,350,350,62,11,gold);
+    lcd.setTextColor(ivory); lcd.drawString("SHOW QR CODE",480,371);
   }
-  lcd.setTextSize(1);
-  lcd.setTextColor(wifiConnected?green:lcd.color565(240,190,100));
-  String status=wifiStatusMessage;
-  if(status.length()>78) status=status.substring(0,75)+"...";
-  lcd.drawString(status,80,445);
+  lcd.setTextColor(wifiConnected?forest:displayColor565(120,58,0)); setUIFont(1,true);
+  String status=wifiStatusMessage; if(status.length()>82) status=status.substring(0,79)+"...";
+  lcd.drawString(status,58,438);
 }
 
 void drawWifiQRCode() {
   DisplayFrameScope displayFrame;
-  lcd.fillScreen(lcd.color565(18,22,27));
-  lcd.setTextColor(white);
-  lcd.setTextSize(3);
-  lcd.drawString("PHOTO FRAME WEBSITE",190,18);
-  lcd.setTextSize(1);
-  lcd.setTextColor(lcd.color565(190,200,205));
-  lcd.drawString("Scan this code with your phone camera",245,68);
-
-  if (!wifiConnected || !webServerStarted) {
-    lcd.setTextColor(lcd.color565(240,190,100));
-    lcd.setTextSize(2);
-    lcd.drawString("Website is not available.",245,210);
-    lcd.setTextSize(1);
-    lcd.drawString("Check Wi-Fi and SD card connection.",265,245);
+  const uint16_t bg=displayColor565(244,235,216), forest=displayColor565(20,58,43), ink=displayColor565(22,34,27), muted=displayColor565(42,55,46);
+  lcd.fillScreen(bg); lcd.fillRect(0,0,800,88,forest);
+  lcd.setTextColor(displayColor565(255,248,230)); setUIFont(3, true); lcd.drawString("OPEN YOUR PHOTO FRAME",170,22);
+  lcd.fillRoundRect(25,20,135,48,10,displayColor565(34,76,55)); setUIFont(1); lcd.drawString("<  BACK",65,38);
+  if(!wifiConnected || !webServerStarted){
+    lcd.setTextColor(ink); setUIFont(2, true); lcd.drawString("The website is not available right now.",145,210);
+    setUIFont(1); lcd.drawString("Check the Wi-Fi and SD card connection.",245,245);
   } else {
-    String websiteUrl = "http://" + WiFi.localIP().toString() + "/";
-    QRCode qr;
-    // Version 3-L comfortably fits the frame's local IPv4 URL.
-    static uint8_t qrData[256];
-    qrcode_initText(&qr, qrData, 3, ECC_LOW, websiteUrl.c_str());
-
-    const int moduleScale = 7;
-    const int qrPixels = qr.size * moduleScale;
-    const int qrX = 72;
-    const int qrY = 125;
-    lcd.fillRect(qrX-10,qrY-10,qrPixels+20,qrPixels+20,white);
-    for (uint8_t y=0; y<qr.size; y++) {
-      for (uint8_t x=0; x<qr.size; x++) {
-        if (qrcode_getModule(&qr,x,y)) {
-          lcd.fillRect(qrX+x*moduleScale,qrY+y*moduleScale,
-                       moduleScale,moduleScale,black);
-        }
-      }
-    }
-
-    lcd.setTextColor(white);
-    lcd.setTextSize(2);
-    lcd.drawString("OPEN THIS ADDRESS",330,170);
-    lcd.setTextSize(2);
-    lcd.setTextColor(lcd.color565(130,210,160));
-    lcd.drawString(websiteUrl,330,215);
-    lcd.setTextSize(1);
-    lcd.setTextColor(lcd.color565(190,200,205));
-    lcd.drawString("Your phone must be connected to the same",330,270);
-    lcd.drawString("Wi-Fi network as the photo frame.",330,290);
+    String websiteUrl="http://"+WiFi.localIP().toString()+"/"; QRCode qr; static uint8_t qrData[256];
+    qrcode_initText(&qr,qrData,3,ECC_LOW,websiteUrl.c_str());
+    const int moduleScale=8, quietZone=32, qrPixels=qr.size*moduleScale, qrX=48, qrY=135;
+    lcd.fillRect(qrX-quietZone,qrY-quietZone,qrPixels+2*quietZone,qrPixels+2*quietZone,0xFFFF);
+    for(uint8_t y=0;y<qr.size;y++) for(uint8_t x=0;x<qr.size;x++)
+      if(qrcode_getModule(&qr,x,y)) lcd.fillRect(qrX+x*moduleScale,qrY+y*moduleScale,moduleScale,moduleScale,0x0000);
+    lcd.fillRoundRect(350,145,410,235,16,displayColor565(255,248,230));
+    lcd.setTextColor(forest); setUIFont(2, true); lcd.drawString("SCAN TO OPEN",405,180);
+    lcd.setTextColor(ink); setUIFont(2, true); lcd.drawString(websiteUrl,375,225);
+    lcd.setTextColor(muted); setUIFont(1);
+    lcd.drawString("1. Connect your phone to the same Wi-Fi.",390,285);
+    lcd.drawString("2. Open your camera and point it at the code.",390,310);
+    lcd.drawString("3. Tap the link that appears.",390,335);
+    lcd.drawString("You can also type the address shown above.",385,360);
   }
-
-  lcd.fillRoundRect(300,390,200,58,10,blue);
-  lcd.drawRoundRect(300,390,200,58,10,white);
-  lcd.setTextColor(white);
-  lcd.setTextSize(2);
-  lcd.drawString("BACK",365,408);
+  lcd.fillRoundRect(300,405,200,52,10,forest); lcd.setTextColor(displayColor565(255,248,230)); setUIFont(2, true); lcd.drawString("BACK",365,421);
 }
 
 void drawWifiKeyboard() {
   DisplayFrameScope displayFrame;
-  lcd.fillScreen(lcd.color565(18,22,27));
-  lcd.setTextColor(white); lcd.setTextSize(2);
-  lcd.drawString(wifiInputTarget==WIFI_INPUT_SSID?"ENTER NETWORK NAME":"ENTER WI-FI PASSWORD",190,18);
-  lcd.drawRoundRect(35,55,730,48,8,white);
-  String shown=wifiKeyboardText;
-  if(shown.length()>62) shown="..."+shown.substring(shown.length()-59);
-  lcd.setTextSize(2); lcd.drawString(shown,50,70);
-
+  const uint16_t bg=displayColor565(239,234,220), forest=displayColor565(20,58,43);
+  const uint16_t ivory=displayColor565(255,250,239), ink=displayColor565(30,42,34);
+  const uint16_t gold=displayColor565(202,156,61), muted=displayColor565(82,88,77);
+  lcd.fillScreen(bg); lcd.fillRect(0,0,800,104,forest); lcd.fillRect(0,101,800,3,gold);
+  lcd.setTextColor(ivory); setUIFont(2,true);
+  lcd.drawString(wifiInputTarget==WIFI_INPUT_SSID?"ENTER WI-FI NETWORK NAME":"ENTER WI-FI PASSWORD",190,13);
+  setUIFont(1); lcd.setTextColor(displayColor565(235,218,176));
+  lcd.drawString("Tap each key, then press DONE when finished.",250,43);
+  lcd.fillRoundRect(30,65,740,30,7,ivory);
+  String shown=wifiKeyboardText; if(shown.length()>62) shown="..."+shown.substring(shown.length()-59);
+  lcd.setTextColor(ink); setUIFont(2,true); lcd.drawString(shown,45,70);
   const char* rowsLetters[4]={"1234567890","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"};
-  const char* rowsSymbols[4]={"!@#$%^&*()","-_=+[]{}<>",";:'\\\",.?/`","\\\\|~^%&*"};
-  const int rowY[4]={125,185,245,305};
-  const int rowN[4]={10,10,9,7};
+  const char* rowsSymbols[4] = {
+    "!@#$%^&*()",
+    "-_=+[]{}<>",
+    ";:'.,?/~+",
+    "\\|~^%&*"
+  };
+  const int rowY[4]={125,185,245,305}; const int rowN[4]={10,10,9,7};
   for(int r=0;r<4;r++) {
-    int left=(800-rowN[r]*66)/2;
-    const char* row=wifiKeyboardSymbols?rowsSymbols[r]:rowsLetters[r];
+    int left=(800-rowN[r]*66)/2; const char* row=wifiKeyboardSymbols?rowsSymbols[r]:rowsLetters[r];
     for(int c=0;c<rowN[r];c++) {
       int x=left+c*66;
-      lcd.fillRoundRect(x,rowY[r],60,48,6,lcd.color565(48,57,65));
-      lcd.setTextColor(white); lcd.setTextSize(2);
-      char key[2]={row[c],0};
+      lcd.fillRoundRect(x+1,rowY[r]+2,60,48,7,displayColor565(215,207,188));
+      lcd.fillRoundRect(x,rowY[r],60,46,7,ivory);
+      lcd.drawRoundRect(x,rowY[r],60,46,7,displayColor565(190,177,148));
+      lcd.setTextColor(ink); setUIFont(2,true); char key[2]={row[c],0};
       if(!wifiKeyboardUppercase && key[0]>='A' && key[0]<='Z') key[0]+=32;
-      lcd.drawString(key,x+22,rowY[r]+14);
+      lcd.drawString(key,x+22,rowY[r]+13);
     }
   }
-  lcd.fillRoundRect(12,375,118,58,8,blue);
-  lcd.fillRoundRect(140,375,118,58,8,blue);
-  lcd.fillRoundRect(268,375,158,58,8,lcd.color565(48,57,65));
-  lcd.fillRoundRect(436,375,126,58,8,lcd.color565(135,55,55));
-  lcd.fillRoundRect(572,375,216,58,8,green);
-  lcd.setTextSize(1); lcd.setTextColor(white);
-  lcd.drawString(wifiKeyboardUppercase?"SHIFT":"shift",48,398);
-  lcd.drawString(wifiKeyboardSymbols?"ABC":"123 / #",166,398);
-  lcd.drawString("SPACE",320,398);
-  lcd.drawString("DELETE",470,398);
-  lcd.drawString("DONE",660,398);
+  const int bx[5]={12,140,268,436,572}, bw[5]={118,118,158,126,216};
+  const char* labels[5]={"SHIFT","123 / #","SPACE","DELETE","DONE"};
+  const uint16_t fills[5]={forest,forest,ivory,displayColor565(112,55,39),forest};
+  for(int i=0;i<5;i++) {
+    lcd.fillRoundRect(bx[i],375,bw[i],58,9,fills[i]);
+    lcd.drawRoundRect(bx[i],375,bw[i],58,9,gold);
+    lcd.setTextColor(i==2?ink:ivory); setUIFont(1,true);
+    int tx=bx[i]+(bw[i]-lcd.textWidth(labels[i]))/2;
+    lcd.drawString(labels[i],tx,396);
+  }
 }
 
 void deleteSelectedPhoto() {
@@ -1996,6 +2356,7 @@ void setup() {
   }
 
   if (!ledcAttach(TFT_BL, 5000, 8)) Serial.println("Backlight PWM attach failed.");
+  displayFrameMutex = xSemaphoreCreateRecursiveMutex();
   framePreferences.begin("photo-frame", false);
   backlightBrightness=framePreferences.getUChar("brightness",220);
   ledcWrite(TFT_BL,backlightBrightness);
@@ -2037,11 +2398,11 @@ void setup() {
   }
 
   // Define colors
-  black = lcd.color565(0, 0, 0);
-  white = lcd.color565(255, 255, 255);
-  gray = lcd.color565(55, 55, 55);
-  green = lcd.color565(0, 130, 70);
-  blue = lcd.color565(30, 90, 180);
+  black = displayColor565(0, 0, 0);
+  white = displayColor565(255, 255, 255);
+  gray = displayColor565(55, 55, 55);
+  green = displayColor565(20, 58, 43);  // Forest green
+  blue = displayColor565(112, 55, 39);    // Cherry wood; no blue UI elements
 
   // Connect to Wi-Fi and prepare the website before the startup greeting.
   connectWiFi();
@@ -2062,7 +2423,7 @@ void setup() {
     DisplayFrameScope displayFrame;
     lcd.fillScreen(black);
     lcd.setTextColor(white);
-    lcd.setTextSize(3);
+    setUIFont(3, true);
     lcd.drawString("UPLOAD PHOTOS TO BEGIN", 130, 220);
   }
 
@@ -2099,7 +2460,7 @@ void loop() {
       DisplayFrameScope displayFrame;
       lcd.fillScreen(black);
       lcd.setTextColor(white);
-      lcd.setTextSize(3);
+      setUIFont(3, true);
       lcd.drawString("UPLOAD PHOTOS TO BEGIN", 130, 220);
     }
   }
