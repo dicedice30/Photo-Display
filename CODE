@@ -1873,7 +1873,7 @@ void drawWifiKeyboard() {
   String shown=wifiKeyboardText; if(shown.length()>62) shown="..."+shown.substring(shown.length()-59);
   lcd.setTextColor(ink); lcd.setTextSize(2); lcd.drawString(shown,50,73);
   const char* rowsLetters[4]={"1234567890","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"};
-  const char* rowsSymbols[4]={"!@#$%^&*()","-_=+[]{}<>",";:'",.?/","\\\\|~^%&*"};
+  const char* rowsSymbols[4]={"!@#$%^&*()","-_=+[]{}<>",";:'\\\",.?/`","\\\\|~^%&*"};
   const int rowY[4]={125,185,245,305}; const int rowN[4]={10,10,9,7};
   for(int r=0;r<4;r++){
     int left=(800-rowN[r]*66)/2; const char* row=wifiKeyboardSymbols?rowsSymbols[r]:rowsLetters[r];
