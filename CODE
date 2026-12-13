@@ -119,6 +119,14 @@ public:
 
    LGFX lcd;
 
+// Empirical RGB channel correction from the CrowPanel V3 color test:
+// requested R -> physical B, G -> physical R, B -> physical G.
+// Pre-rotate generated graphics colors so the panel displays the intended RGB.
+// JPEGDEC's decoded pixel data is not passed through this helper.
+uint16_t displayColor565(uint8_t r, uint8_t g, uint8_t b) {
+  return lcd.color565(b, r, g);
+}
+
 // Use LovyanGFX's built-in sans-serif bitmap font. The existing screen
 // coordinates were designed around compact bitmap text, not large point fonts.
 void setUIFont(uint8_t size, bool bold = false) {
@@ -232,8 +240,8 @@ volatile bool puppyAnimationRunning = false;
 TaskHandle_t puppyAnimationTaskHandle = nullptr;
 
 void drawPuppyTailPose(uint8_t pose) {
-  const uint16_t forest = lcd.color565(20, 58, 43);
-  const uint16_t cream = lcd.color565(255, 248, 226);
+  const uint16_t forest = displayColor565(20, 58, 43);
+  const uint16_t cream = displayColor565(255, 248, 226);
   const int baseX = PUPPY_X + 137;
   const int baseY = PUPPY_Y + 58;
   const int tipOffsets[15] = {-23,-19,-15,-10,-5,0,5,10,15,20,23,19,14,8,2};
@@ -247,10 +255,10 @@ void drawPuppyTailPose(uint8_t pose) {
 }
 
 void drawPuppyBase() {
-  const uint16_t forest = lcd.color565(20, 58, 43);
-  const uint16_t cream = lcd.color565(255, 248, 226);
-  const uint16_t tan = lcd.color565(153, 116, 62);
-  const uint16_t red = lcd.color565(214, 91, 91);
+  const uint16_t forest = displayColor565(20, 58, 43);
+  const uint16_t cream = displayColor565(255, 248, 226);
+  const uint16_t tan = displayColor565(153, 116, 62);
+  const uint16_t red = displayColor565(214, 91, 91);
   lcd.fillRoundRect(PUPPY_X + 8, PUPPY_Y + 4, 164, 108, 18, forest);
 
   // Legs and body: a compact side-on white dog inspired by the reference art.
@@ -301,7 +309,7 @@ void beginPuppyLoader() {
     DisplayFrameScope frame;
     drawPuppyBase();
     drawPuppyTailPose(0);
-    const uint16_t cream = lcd.color565(255, 248, 226);
+    const uint16_t cream = displayColor565(255, 248, 226);
     lcd.setTextColor(cream);
     setUIFont(1, true);
     lcd.setTextDatum(MC_DATUM);
@@ -645,7 +653,7 @@ void handleTouch(int x, int y) {
       frameScreen=SCREEN_DELETE_CONFIRM;
       {
         DisplayFrameScope displayFrame;
-        lcd.fillRoundRect(150,145,500,190,16,lcd.color565(35,35,35));
+        lcd.fillRoundRect(150,145,500,190,16,displayColor565(35,35,35));
         lcd.drawRoundRect(150,145,500,190,16,white);
         lcd.setTextColor(white); setUIFont(2, true);
         lcd.drawString("DELETE THIS PHOTO?",265,185);
@@ -1255,9 +1263,9 @@ void drawTranslucentControlTriangle(int x1, int y1, int x2, int y2,
 // The transport icons are blended 50% with the image beneath them.
 void drawNavigationPressFeedback(bool previous) {
   DisplayFrameScope displayFrame;
-  const uint16_t pressFill = lcd.color565(184,133,48);
-  const uint16_t pressEdge = lcd.color565(236, 190, 92);
-  const uint16_t arrowColor = lcd.color565(255, 248, 230);
+  const uint16_t pressFill = displayColor565(184,133,48);
+  const uint16_t pressEdge = displayColor565(236, 190, 92);
+  const uint16_t arrowColor = displayColor565(255, 248, 230);
   const int buttonX = previous ? 88 : 612;
 
   // Brief filled highlight makes the touch register visibly before the
@@ -1295,7 +1303,7 @@ void drawPhotoControls() {
   }
 
   // White symbols are blended 50% with the photo for a softer appearance.
-  const uint16_t controlColor = lcd.color565(248, 248, 248);
+  const uint16_t controlColor = displayColor565(248, 248, 248);
 
   // Previous: bar + filled left-facing triangle.
   drawTranslucentControlRect(118, 437, 3, 26, controlColor);
@@ -1848,12 +1856,12 @@ void returnToSlideshow() {
 
 void drawMainMenu() {
   DisplayFrameScope displayFrame;
-  const uint16_t bg=lcd.color565(244,235,216), forest=lcd.color565(20,58,43);
-  const uint16_t ink=lcd.color565(22,34,27), muted=lcd.color565(42,55,46);
+  const uint16_t bg=displayColor565(244,235,216), forest=displayColor565(20,58,43);
+  const uint16_t ink=displayColor565(22,34,27), muted=displayColor565(42,55,46);
   lcd.fillScreen(bg); lcd.fillRect(0,0,800,112,forest);
-  lcd.setTextColor(lcd.color565(255,248,230)); setUIFont(3, true);
+  lcd.setTextColor(displayColor565(255,248,230)); setUIFont(3, true);
   lcd.drawString("YOUR PHOTO FRAME",48,25);
-  setUIFont(1); lcd.setTextColor(lcd.color565(245,225,174));
+  setUIFont(1); lcd.setTextColor(displayColor565(245,225,174));
   lcd.drawString("A little home for your favorite moments",50,72);
   lcd.setTextColor(ink); setUIFont(2, true); lcd.drawString("What would you like to do?",55,135);
   const int xs[3]={65,295,525};
@@ -1861,38 +1869,38 @@ void drawMainMenu() {
   const char* details[3]={"Enjoy your photos","Browse and manage","Personalize your frame"};
   const char* marks[3]={">","P","S"};
   for(int i=0;i<3;i++){
-    lcd.fillRoundRect(xs[i],190,210,150,16,lcd.color565(255,248,230));
-    lcd.drawRoundRect(xs[i],190,210,150,16,lcd.color565(202,156,61));
+    lcd.fillRoundRect(xs[i],190,210,150,16,displayColor565(255,248,230));
+    lcd.drawRoundRect(xs[i],190,210,150,16,displayColor565(202,156,61));
     lcd.fillCircle(xs[i]+105,235,25,forest);
-    lcd.setTextColor(lcd.color565(202,156,61)); setUIFont(3, true); lcd.drawString(marks[i],xs[i]+95,218);
+    lcd.setTextColor(displayColor565(202,156,61)); setUIFont(3, true); lcd.drawString(marks[i],xs[i]+95,218);
     lcd.setTextColor(forest); setUIFont(2, true); lcd.drawString(titles[i],xs[i]+18,278);
     lcd.setTextColor(muted); setUIFont(1); lcd.drawString(details[i],xs[i]+18,310);
   }
   lcd.setTextColor(muted); setUIFont(1);
   lcd.drawString("Tap a card to continue   -   Menu closes automatically after 15 seconds",115,390);
-  lcd.fillRoundRect(615,375,150,48,9,lcd.color565(112,55,39));
-  lcd.drawRoundRect(615,375,150,48,9,lcd.color565(218,170,76));
-  lcd.setTextColor(lcd.color565(255,248,230)); setUIFont(2,true);
+  lcd.fillRoundRect(615,375,150,48,9,displayColor565(112,55,39));
+  lcd.drawRoundRect(615,375,150,48,9,displayColor565(218,170,76));
+  lcd.setTextColor(displayColor565(255,248,230)); setUIFont(2,true);
   lcd.drawString("COLOR TEST",635,390);
 }
 
 void drawColorTestScreen() {
   DisplayFrameScope displayFrame;
-  const uint16_t ink=lcd.color565(20,30,24);
-  const uint16_t cream=lcd.color565(244,235,216);
+  const uint16_t ink=displayColor565(20,30,24);
+  const uint16_t cream=displayColor565(244,235,216);
   lcd.fillScreen(cream);
-  lcd.fillRect(0,0,800,72,lcd.color565(20,58,43));
-  lcd.setTextColor(lcd.color565(255,248,230)); setUIFont(3,true);
+  lcd.fillRect(0,0,800,72,displayColor565(20,58,43));
+  lcd.setTextColor(displayColor565(255,248,230)); setUIFont(3,true);
   lcd.drawString("DISPLAY COLOR TEST",24,18);
   const int xs[3]={24,278,532};
   const int ys[2]={100,260};
   const char* names[6]={"RED  (255, 0, 0)","GREEN  (0, 255, 0)","BLUE  (0, 0, 255)","WHITE  (255, 255, 255)","BLACK  (0, 0, 0)","CREAM  (244, 235, 216)"};
-  const uint16_t colors[6]={lcd.color565(255,0,0),lcd.color565(0,255,0),lcd.color565(0,0,255),lcd.color565(255,255,255),lcd.color565(0,0,0),lcd.color565(244,235,216)};
+  const uint16_t colors[6]={displayColor565(255,0,0),displayColor565(0,255,0),displayColor565(0,0,255),displayColor565(255,255,255),displayColor565(0,0,0),displayColor565(244,235,216)};
   for(int i=0;i<6;i++) {
     int x=xs[i%3], y=ys[i/3];
     lcd.fillRoundRect(x,y,244,132,10,colors[i]);
     lcd.drawRoundRect(x,y,244,132,10,ink);
-    lcd.setTextColor((i==0||i==1||i==2||i==4)?lcd.color565(255,255,255):ink);
+    lcd.setTextColor((i==0||i==1||i==2||i==4)?displayColor565(255,255,255):ink);
     setUIFont(2,true);
     lcd.drawString(names[i],x+12,y+52);
   }
@@ -1903,10 +1911,10 @@ void drawColorTestScreen() {
 
 void drawPhotoGallery() {
   DisplayFrameScope displayFrame;
-  const uint16_t bg=lcd.color565(244,235,216), forest=lcd.color565(20,58,43), ink=lcd.color565(22,34,27), muted=lcd.color565(42,55,46);
+  const uint16_t bg=displayColor565(244,235,216), forest=displayColor565(20,58,43), ink=displayColor565(22,34,27), muted=displayColor565(42,55,46);
   lcd.fillScreen(bg); lcd.fillRect(0,0,800,88,forest);
-  lcd.setTextColor(lcd.color565(255,248,230)); setUIFont(3, true); lcd.drawString("PHOTO LIBRARY",260,22);
-  lcd.fillRoundRect(25,20,135,48,10,lcd.color565(34,76,55)); setUIFont(1); lcd.drawString("<  BACK",65,38);
+  lcd.setTextColor(displayColor565(255,248,230)); setUIFont(3, true); lcd.drawString("PHOTO LIBRARY",260,22);
+  lcd.fillRoundRect(25,20,135,48,10,displayColor565(34,76,55)); setUIFont(1); lcd.drawString("<  BACK",65,38);
   lcd.setTextColor(ink); setUIFont(1); lcd.drawString("Select a photo to preview or delete it.",45,100);
   if(photoCount==0){
     setUIFont(2, true); lcd.drawString("No photos found on the SD card.",205,220);
@@ -1914,7 +1922,7 @@ void drawPhotoGallery() {
   }
   for(int i=0;i<GALLERY_PAGE_SIZE;i++){
     int p=galleryPage*GALLERY_PAGE_SIZE+i; if(p>=photoCount) break; int y=94+i*48;
-    lcd.fillRoundRect(35,y,730,40,8,lcd.color565(255,248,230)); lcd.drawRoundRect(35,y,730,40,8,lcd.color565(145,91,63));
+    lcd.fillRoundRect(35,y,730,40,8,displayColor565(255,248,230)); lcd.drawRoundRect(35,y,730,40,8,displayColor565(145,91,63));
     lcd.setTextColor(ink); setUIFont(2, true); String label=String(p+1)+".  "+photoFiles[p];
     if(label.length()>52) label=label.substring(0,49)+"...";
     lcd.drawString(label,52,y+11); lcd.setTextColor(forest); setUIFont(1); lcd.drawString("VIEW  >",680,y+15);
@@ -1929,7 +1937,7 @@ void drawPhotoGallery() {
 void drawGalleryPreview(int photoIndex) {
   if(photoIndex<0||photoIndex>=photoCount){frameScreen=SCREEN_PHOTOS;drawPhotoGallery();return;}
   if(!nextSlideBuffer&&!allocateSlideBuffers()){
-    lcd.fillScreen(lcd.color565(244,235,216)); lcd.setTextColor(lcd.color565(22,34,27));
+    lcd.fillScreen(displayColor565(244,235,216)); lcd.setTextColor(displayColor565(22,34,27));
     lcd.drawString("Not enough memory to preview.",200,220); return;
   }
   size_t bytes=(size_t)SCREEN_WIDTH*PHOTO_AREA_HEIGHT*sizeof(uint16_t);
@@ -1943,79 +1951,79 @@ void drawGalleryPreview(int photoIndex) {
       lcd.pushImage(0,0,SCREEN_WIDTH,PHOTO_AREA_HEIGHT,nextSlideBuffer);
       drawPhotoMetadata(photoIndex,0,SCREEN_WIDTH);
     } else {
-      lcd.fillScreen(lcd.color565(244,235,216));
-      lcd.setTextColor(lcd.color565(22,34,27));
+      lcd.fillScreen(displayColor565(244,235,216));
+      lcd.setTextColor(displayColor565(22,34,27));
       setUIFont(2, true);
       lcd.drawString("Could not load this photo.",210,220);
     }
-    const uint16_t forest=lcd.color565(20,58,43);
-    lcd.fillRect(0,0,SCREEN_WIDTH,58,forest); lcd.setTextColor(lcd.color565(255,248,230)); setUIFont(2, true);
+    const uint16_t forest=displayColor565(20,58,43);
+    lcd.fillRect(0,0,SCREEN_WIDTH,58,forest); lcd.setTextColor(displayColor565(255,248,230)); setUIFont(2, true);
     lcd.drawString("< PHOTO LIBRARY",20,18);
     String name=photoFiles[photoIndex]; if(name.length()>65) name=name.substring(0,62)+"...";
     setUIFont(1); lcd.drawString(name,260,25);
-    lcd.fillRect(0,PHOTO_AREA_HEIGHT,SCREEN_WIDTH,SCREEN_HEIGHT-PHOTO_AREA_HEIGHT,lcd.color565(244,235,216));
-    lcd.fillRoundRect(25,405,180,55,10,forest); lcd.fillRoundRect(595,405,180,55,10,lcd.color565(112,55,39));
-    lcd.setTextColor(lcd.color565(255,248,230)); setUIFont(2, true); lcd.drawString("BACK",85,423); lcd.drawString("DELETE",640,423);
+    lcd.fillRect(0,PHOTO_AREA_HEIGHT,SCREEN_WIDTH,SCREEN_HEIGHT-PHOTO_AREA_HEIGHT,displayColor565(244,235,216));
+    lcd.fillRoundRect(25,405,180,55,10,forest); lcd.fillRoundRect(595,405,180,55,10,displayColor565(112,55,39));
+    lcd.setTextColor(displayColor565(255,248,230)); setUIFont(2, true); lcd.drawString("BACK",85,423); lcd.drawString("DELETE",640,423);
   }
 }
 
 void drawBrightnessSettings() {
   DisplayFrameScope displayFrame;
-  const uint16_t bg=lcd.color565(244,235,216), forest=lcd.color565(20,58,43);
-  const uint16_t ink=lcd.color565(22,34,27), muted=lcd.color565(42,55,46);
+  const uint16_t bg=displayColor565(244,235,216), forest=displayColor565(20,58,43);
+  const uint16_t ink=displayColor565(22,34,27), muted=displayColor565(42,55,46);
   lcd.fillScreen(bg); lcd.fillRect(0,0,800,96,forest);
-  lcd.setTextColor(lcd.color565(255,248,230)); setUIFont(3, true); lcd.drawString("DISPLAY SETTINGS",230,25);
-  lcd.fillRoundRect(28,25,130,48,10,lcd.color565(34,76,55));
+  lcd.setTextColor(displayColor565(255,248,230)); setUIFont(3, true); lcd.drawString("DISPLAY SETTINGS",230,25);
+  lcd.fillRoundRect(28,25,130,48,10,displayColor565(34,76,55));
   setUIFont(1); lcd.drawString("<  BACK",65,43);
   lcd.setTextColor(ink); setUIFont(2, true); lcd.drawString("Screen brightness",80,135);
   lcd.setTextColor(muted); setUIFont(1); lcd.drawString("Touch anywhere along the bar to adjust the display.",80,172);
-  lcd.fillRoundRect(90,220,620,18,9,lcd.color565(145,91,63));
+  lcd.fillRoundRect(90,220,620,18,9,displayColor565(145,91,63));
   int w=map(backlightBrightness,0,255,0,620);
   if(w>0) lcd.fillRoundRect(90,220,w,18,9,forest);
-  lcd.fillCircle(90+w,229,17,lcd.color565(255,248,230)); lcd.drawCircle(90+w,229,17,forest);
+  lcd.fillCircle(90+w,229,17,displayColor565(255,248,230)); lcd.drawCircle(90+w,229,17,forest);
   char pct[16]; sprintf(pct,"%d%%",(backlightBrightness*100)/255);
   lcd.setTextColor(forest); setUIFont(2, true); lcd.drawString("DIM",90,265); lcd.drawString("BRIGHT",650,265); lcd.drawString(pct,375,300);
   lcd.setTextColor(muted); setUIFont(1); lcd.drawString("Your brightness preference is saved automatically.",255,325);
   lcd.fillRoundRect(105,355,590,65,14,forest);
-  lcd.setTextColor(lcd.color565(255,248,230)); setUIFont(2, true); lcd.drawString("WI-FI & WEBSITE SETTINGS",235,375);
+  lcd.setTextColor(displayColor565(255,248,230)); setUIFont(2, true); lcd.drawString("WI-FI & WEBSITE SETTINGS",235,375);
   setUIFont(1); lcd.drawString("Connect your frame and view its upload QR code",260,402);
 } 
 
 void drawWifiSettings() {
   DisplayFrameScope displayFrame;
-  const uint16_t bg=lcd.color565(244,235,216), forest=lcd.color565(20,58,43);
-  const uint16_t ink=lcd.color565(22,34,27), muted=lcd.color565(42,55,46), card=lcd.color565(255,248,230);
+  const uint16_t bg=displayColor565(244,235,216), forest=displayColor565(20,58,43);
+  const uint16_t ink=displayColor565(22,34,27), muted=displayColor565(42,55,46), card=displayColor565(255,248,230);
   lcd.fillScreen(bg); lcd.fillRect(0,0,800,88,forest);
-  lcd.setTextColor(lcd.color565(255,248,230)); setUIFont(3, true); lcd.drawString("WI-FI & WEBSITE",230,22);
-  lcd.fillRoundRect(25,20,135,48,10,lcd.color565(34,76,55)); setUIFont(1); lcd.drawString("<  BACK",65,38);
+  lcd.setTextColor(displayColor565(255,248,230)); setUIFont(3, true); lcd.drawString("WI-FI & WEBSITE",230,22);
+  lcd.fillRoundRect(25,20,135,48,10,displayColor565(34,76,55)); setUIFont(1); lcd.drawString("<  BACK",65,38);
   lcd.setTextColor(ink); setUIFont(1); lcd.drawString("NETWORK NAME",70,105);
-  lcd.fillRoundRect(65,125,670,58,10,card); lcd.drawRoundRect(65,125,670,58,10,lcd.color565(145,91,63));
+  lcd.fillRoundRect(65,125,670,58,10,card); lcd.drawRoundRect(65,125,670,58,10,displayColor565(145,91,63));
   setUIFont(2, true); String ssidLabel=wifiSSID.length()?wifiSSID:"Tap to enter your Wi-Fi name";
   if(ssidLabel.length()>35) ssidLabel=ssidLabel.substring(0,32)+"...";
   lcd.setTextColor(wifiSSID.length()?ink:muted); lcd.drawString(ssidLabel,85,144);
   setUIFont(1); lcd.setTextColor(ink); lcd.drawString("PASSWORD",70,195);
-  lcd.fillRoundRect(65,215,670,58,10,card); lcd.drawRoundRect(65,215,670,58,10,lcd.color565(145,91,63));
+  lcd.fillRoundRect(65,215,670,58,10,card); lcd.drawRoundRect(65,215,670,58,10,displayColor565(145,91,63));
   String masked=""; for(size_t i=0;i<wifiPassword.length();i++) masked+="*";
   setUIFont(2, true); lcd.setTextColor(wifiPassword.length()?ink:muted); lcd.drawString(wifiPassword.length()?masked:"Tap to enter your Wi-Fi password",85,234);
   lcd.setTextColor(muted); setUIFont(1); lcd.drawString("IP ADDRESS",70,290);
   lcd.setTextColor(ink); setUIFont(2, true); lcd.drawString("Automatic (DHCP)",70,308);
   setUIFont(1); lcd.setTextColor(muted); lcd.drawString("Your router assigns an address automatically.",300,315);
-  lcd.fillRoundRect(75,355,315,62,12,forest); lcd.setTextColor(lcd.color565(255,248,230)); setUIFont(2, true); lcd.drawString("SAVE & CONNECT",145,375);
+  lcd.fillRoundRect(75,355,315,62,12,forest); lcd.setTextColor(displayColor565(255,248,230)); setUIFont(2, true); lcd.drawString("SAVE & CONNECT",145,375);
   if(wifiConnected && webServerStarted){
-    lcd.fillRoundRect(420,355,305,62,12,lcd.color565(34,76,55)); lcd.drawRoundRect(420,355,305,62,12,forest);
-    lcd.setTextColor(lcd.color565(255,248,230)); lcd.drawString("SHOW QR CODE",495,375);
+    lcd.fillRoundRect(420,355,305,62,12,displayColor565(34,76,55)); lcd.drawRoundRect(420,355,305,62,12,forest);
+    lcd.setTextColor(displayColor565(255,248,230)); lcd.drawString("SHOW QR CODE",495,375);
   }
-  lcd.setTextColor(wifiConnected?forest:lcd.color565(120,58,0)); setUIFont(1);
+  lcd.setTextColor(wifiConnected?forest:displayColor565(120,58,0)); setUIFont(1);
   String status=wifiStatusMessage; if(status.length()>78) status=status.substring(0,75)+"...";
   lcd.drawString(status,70,445);
 }
 
 void drawWifiQRCode() {
   DisplayFrameScope displayFrame;
-  const uint16_t bg=lcd.color565(244,235,216), forest=lcd.color565(20,58,43), ink=lcd.color565(22,34,27), muted=lcd.color565(42,55,46);
+  const uint16_t bg=displayColor565(244,235,216), forest=displayColor565(20,58,43), ink=displayColor565(22,34,27), muted=displayColor565(42,55,46);
   lcd.fillScreen(bg); lcd.fillRect(0,0,800,88,forest);
-  lcd.setTextColor(lcd.color565(255,248,230)); setUIFont(3, true); lcd.drawString("OPEN YOUR PHOTO FRAME",170,22);
-  lcd.fillRoundRect(25,20,135,48,10,lcd.color565(34,76,55)); setUIFont(1); lcd.drawString("<  BACK",65,38);
+  lcd.setTextColor(displayColor565(255,248,230)); setUIFont(3, true); lcd.drawString("OPEN YOUR PHOTO FRAME",170,22);
+  lcd.fillRoundRect(25,20,135,48,10,displayColor565(34,76,55)); setUIFont(1); lcd.drawString("<  BACK",65,38);
   if(!wifiConnected || !webServerStarted){
     lcd.setTextColor(ink); setUIFont(2, true); lcd.drawString("The website is not available right now.",145,210);
     setUIFont(1); lcd.drawString("Check the Wi-Fi and SD card connection.",245,245);
@@ -2026,7 +2034,7 @@ void drawWifiQRCode() {
     lcd.fillRect(qrX-quietZone,qrY-quietZone,qrPixels+2*quietZone,qrPixels+2*quietZone,0xFFFF);
     for(uint8_t y=0;y<qr.size;y++) for(uint8_t x=0;x<qr.size;x++)
       if(qrcode_getModule(&qr,x,y)) lcd.fillRect(qrX+x*moduleScale,qrY+y*moduleScale,moduleScale,moduleScale,0x0000);
-    lcd.fillRoundRect(350,145,410,235,16,lcd.color565(255,248,230));
+    lcd.fillRoundRect(350,145,410,235,16,displayColor565(255,248,230));
     lcd.setTextColor(forest); setUIFont(2, true); lcd.drawString("SCAN TO OPEN",405,180);
     lcd.setTextColor(ink); setUIFont(2, true); lcd.drawString(websiteUrl,375,225);
     lcd.setTextColor(muted); setUIFont(1);
@@ -2035,14 +2043,14 @@ void drawWifiQRCode() {
     lcd.drawString("3. Tap the link that appears.",390,335);
     lcd.drawString("You can also type the address shown above.",385,360);
   }
-  lcd.fillRoundRect(300,405,200,52,10,forest); lcd.setTextColor(lcd.color565(255,248,230)); setUIFont(2, true); lcd.drawString("BACK",365,421);
+  lcd.fillRoundRect(300,405,200,52,10,forest); lcd.setTextColor(displayColor565(255,248,230)); setUIFont(2, true); lcd.drawString("BACK",365,421);
 }
 
 void drawWifiKeyboard() {
   DisplayFrameScope displayFrame;
-  const uint16_t bg=lcd.color565(244,235,216), forest=lcd.color565(20,58,43), ink=lcd.color565(22,34,27), card=lcd.color565(255,248,230);
+  const uint16_t bg=displayColor565(244,235,216), forest=displayColor565(20,58,43), ink=displayColor565(22,34,27), card=displayColor565(255,248,230);
   lcd.fillScreen(bg); lcd.fillRect(0,0,800,108,forest);
-  lcd.setTextColor(lcd.color565(255,248,230)); setUIFont(2, true);
+  lcd.setTextColor(displayColor565(255,248,230)); setUIFont(2, true);
   lcd.drawString(wifiInputTarget==WIFI_INPUT_SSID?"WI-FI NETWORK NAME":"WI-FI PASSWORD",205,15);
   setUIFont(1); lcd.drawString("Tap the keys below, then choose DONE",270,48);
   lcd.fillRoundRect(35,65,730,35,8,card);
@@ -2054,18 +2062,18 @@ void drawWifiKeyboard() {
   for(int r=0;r<4;r++){
     int left=(800-rowN[r]*66)/2; const char* row=wifiKeyboardSymbols?rowsSymbols[r]:rowsLetters[r];
     for(int c=0;c<rowN[r];c++){
-      int x=left+c*66; lcd.fillRoundRect(x,rowY[r],60,48,8,card); lcd.drawRoundRect(x,rowY[r],60,48,8,lcd.color565(145,91,63));
+      int x=left+c*66; lcd.fillRoundRect(x,rowY[r],60,48,8,card); lcd.drawRoundRect(x,rowY[r],60,48,8,displayColor565(145,91,63));
       lcd.setTextColor(ink); setUIFont(2, true); char key[2]={row[c],0};
       if(!wifiKeyboardUppercase && key[0]>='A' && key[0]<='Z') key[0]+=32;
       lcd.drawString(key,x+22,rowY[r]+14);
     }
   }
-  lcd.fillRoundRect(12,375,118,58,9,lcd.color565(34,76,55)); lcd.fillRoundRect(140,375,118,58,9,lcd.color565(34,76,55));
-  lcd.fillRoundRect(268,375,158,58,9,card); lcd.fillRoundRect(436,375,126,58,9,lcd.color565(112,55,39)); lcd.fillRoundRect(572,375,216,58,9,forest);
-  lcd.setTextColor(lcd.color565(255,248,230)); setUIFont(1);
+  lcd.fillRoundRect(12,375,118,58,9,displayColor565(34,76,55)); lcd.fillRoundRect(140,375,118,58,9,displayColor565(34,76,55));
+  lcd.fillRoundRect(268,375,158,58,9,card); lcd.fillRoundRect(436,375,126,58,9,displayColor565(112,55,39)); lcd.fillRoundRect(572,375,216,58,9,forest);
+  lcd.setTextColor(displayColor565(255,248,230)); setUIFont(1);
   lcd.drawString(wifiKeyboardUppercase?"SHIFT":"shift",48,398); lcd.drawString(wifiKeyboardSymbols?"ABC":"123 / #",166,398);
   lcd.setTextColor(ink); lcd.drawString("SPACE",320,398);
-  lcd.setTextColor(lcd.color565(255,248,230)); lcd.drawString("DELETE",470,398); lcd.drawString("DONE",660,398);
+  lcd.setTextColor(displayColor565(255,248,230)); lcd.drawString("DELETE",470,398); lcd.drawString("DONE",660,398);
 }
 
 void deleteSelectedPhoto() {
@@ -2171,11 +2179,11 @@ void setup() {
   }
 
   // Define colors
-  black = lcd.color565(0, 0, 0);
-  white = lcd.color565(255, 255, 255);
-  gray = lcd.color565(55, 55, 55);
-  green = lcd.color565(20, 58, 43);  // Forest green
-  blue = lcd.color565(112, 55, 39);    // Cherry wood; no blue UI elements
+  black = displayColor565(0, 0, 0);
+  white = displayColor565(255, 255, 255);
+  gray = displayColor565(55, 55, 55);
+  green = displayColor565(20, 58, 43);  // Forest green
+  blue = displayColor565(112, 55, 39);    // Cherry wood; no blue UI elements
 
   // Connect to Wi-Fi and prepare the website before the startup greeting.
   connectWiFi();
