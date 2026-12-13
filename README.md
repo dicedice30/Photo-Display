@@ -1,13 +1,9 @@
 # Photo-Display
 
-## Arduino library dependency
+## QR code source
 
-The touchscreen website QR code uses the **QRCode** library by Richard Moore:
-https://github.com/ricmoo/QRCode
+The QR code generator is included directly in this repository as `qrcode.h` and `qrcode.c` (QRCode by Richard Moore, MIT license). No separate QRCode installation through Arduino Library Manager is required.
 
-Install it in Arduino IDE before compiling:
-1. Open **Tools → Manage Libraries…**
-2. Search for **QRCode**.
-3. Install **QRCode by Richard Moore**.
+Keep `CODE`, `qrcode.h`, and `qrcode.c` together in the Arduino sketch folder. The sketch includes the local header and Arduino compiles the C source automatically. Keep `QRCODE-LICENSE.txt` with the project.
 
 After Wi-Fi connects successfully, the frame displays a QR code for its current local website address. A phone must be connected to the same Wi-Fi network to open it.
