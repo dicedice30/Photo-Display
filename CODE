@@ -225,6 +225,7 @@ bool photoListNeedsRefresh = false;
 enum FrameScreen { SCREEN_SLIDESHOW, SCREEN_MENU, SCREEN_PHOTOS, SCREEN_PHOTO_PREVIEW, SCREEN_DELETE_CONFIRM, SCREEN_SETTINGS };
 FrameScreen frameScreen = SCREEN_SLIDESHOW;
 unsigned long uiOpenedAt = 0;
+unsigned long screenOpenedAt = 0;
 const unsigned long MENU_TIMEOUT = 15000;
 Preferences framePreferences;
 int backlightBrightness = 220;
@@ -386,6 +387,7 @@ void handleTouch(int x, int y) {
     } else {
       frameScreen = SCREEN_MENU;
       uiOpenedAt = millis();
+      screenOpenedAt = uiOpenedAt;
       drawMainMenu();
     }
     return;
@@ -1219,8 +1221,19 @@ void applyBrightness(int value) {
 }
 
 void returnToSlideshow() {
-  if(frameScreen!=SCREEN_SLIDESHOW) lastSlideChange += millis()-uiOpenedAt;
+  if(frameScreen!=SCREEN_SLIDESHOW) lastSlideChange += millis()-screenOpenedAt;
   frameScreen=SCREEN_SLIDESHOW;
+  // Restore the unmodified photo underneath the temporary menu overlay.
+  if(slideBufferReady && currentSlideBuffer) {
+    lcd.pushImage(0,0,SCREEN_WIDTH,PHOTO_AREA_HEIGHT,currentSlideBuffer);
+    if(currentPhoto>=0 && currentPhoto<slideCount) {
+      if(slideIsLandscape[currentPhoto]) drawPhotoMetadata(slideLeft[currentPhoto],0,SCREEN_WIDTH);
+      else if(slideRight[currentPhoto]>=0) {
+        drawPhotoMetadata(slideLeft[currentPhoto],0,SCREEN_WIDTH/2);
+        drawPhotoMetadata(slideRight[currentPhoto],SCREEN_WIDTH/2,SCREEN_WIDTH/2);
+      } else drawPhotoMetadata(slideLeft[currentPhoto],0,SCREEN_WIDTH);
+    }
+  }
   drawPhotoControls();
 }
 
