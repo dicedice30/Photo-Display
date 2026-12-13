@@ -404,7 +404,7 @@ unsigned long lastSlideChange = 0;
 
 bool photoListNeedsRefresh = false;
 
-enum FrameScreen { SCREEN_SLIDESHOW, SCREEN_MENU, SCREEN_PHOTOS, SCREEN_PHOTO_PREVIEW, SCREEN_DELETE_CONFIRM, SCREEN_SETTINGS, SCREEN_WIFI_KEYBOARD, SCREEN_WIFI_QR };
+enum FrameScreen { SCREEN_SLIDESHOW, SCREEN_MENU, SCREEN_PHOTOS, SCREEN_PHOTO_PREVIEW, SCREEN_DELETE_CONFIRM, SCREEN_SETTINGS, SCREEN_WIFI_KEYBOARD, SCREEN_WIFI_QR, SCREEN_COLOR_TEST };
 FrameScreen frameScreen = SCREEN_SLIDESHOW;
 unsigned long uiOpenedAt = 0;
 unsigned long screenOpenedAt = 0;
@@ -572,6 +572,7 @@ void drawBrightnessSettings();
 void drawWifiSettings();
 void drawWifiKeyboard();
 void drawWifiQRCode();
+void drawColorTestScreen();
 void returnToSlideshow();
 void deleteSelectedPhoto();
 void applyBrightness(int value);
@@ -613,7 +614,14 @@ void handleTouch(int x, int y) {
       if (x < 300) { returnToSlideshow(); }
       else if (x < 510) { galleryPage=0; frameScreen=SCREEN_PHOTOS; drawPhotoGallery(); }
       else { frameScreen=SCREEN_SETTINGS; drawBrightnessSettings(); }
-    } else if (y > 350) returnToSlideshow();
+    } else if (y > 350 && x >= 600) { frameScreen=SCREEN_COLOR_TEST; drawColorTestScreen(); }
+    else if (y > 350) returnToSlideshow();
+    return;
+  }
+
+  if (frameScreen == SCREEN_COLOR_TEST) {
+    frameScreen=SCREEN_MENU;
+    drawMainMenu();
     return;
   }
 
@@ -1861,7 +1869,36 @@ void drawMainMenu() {
     lcd.setTextColor(muted); setUIFont(1); lcd.drawString(details[i],xs[i]+18,310);
   }
   lcd.setTextColor(muted); setUIFont(1);
-  lcd.drawString("Tap a card to continue   -   Menu closes automatically after 15 seconds",185,390);
+  lcd.drawString("Tap a card to continue   -   Menu closes automatically after 15 seconds",115,390);
+  lcd.fillRoundRect(615,375,150,48,9,lcd.color565(112,55,39));
+  lcd.drawRoundRect(615,375,150,48,9,lcd.color565(218,170,76));
+  lcd.setTextColor(lcd.color565(255,248,230)); setUIFont(2,true);
+  lcd.drawString("COLOR TEST",635,390);
+}
+
+void drawColorTestScreen() {
+  DisplayFrameScope displayFrame;
+  const uint16_t ink=lcd.color565(20,30,24);
+  const uint16_t cream=lcd.color565(244,235,216);
+  lcd.fillScreen(cream);
+  lcd.fillRect(0,0,800,72,lcd.color565(20,58,43));
+  lcd.setTextColor(lcd.color565(255,248,230)); setUIFont(3,true);
+  lcd.drawString("DISPLAY COLOR TEST",24,18);
+  const int xs[3]={24,278,532};
+  const int ys[2]={100,260};
+  const char* names[6]={"RED  (255, 0, 0)","GREEN  (0, 255, 0)","BLUE  (0, 0, 255)","WHITE  (255, 255, 255)","BLACK  (0, 0, 0)","CREAM  (244, 235, 216)"};
+  const uint16_t colors[6]={lcd.color565(255,0,0),lcd.color565(0,255,0),lcd.color565(0,0,255),lcd.color565(255,255,255),lcd.color565(0,0,0),lcd.color565(244,235,216)};
+  for(int i=0;i<6;i++) {
+    int x=xs[i%3], y=ys[i/3];
+    lcd.fillRoundRect(x,y,244,132,10,colors[i]);
+    lcd.drawRoundRect(x,y,244,132,10,ink);
+    lcd.setTextColor((i==0||i==1||i==2||i==4)?lcd.color565(255,255,255):ink);
+    setUIFont(2,true);
+    lcd.drawString(names[i],x+12,y+52);
+  }
+  lcd.setTextColor(ink); setUIFont(1);
+  lcd.drawString("Compare each block with its printed color name.",24,415);
+  lcd.drawString("Tap anywhere to return to the menu.",24,445);
 }
 
 void drawPhotoGallery() {
