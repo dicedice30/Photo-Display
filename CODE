@@ -575,6 +575,7 @@ void drawWifiQRCode();
 void returnToSlideshow();
 void deleteSelectedPhoto();
 void applyBrightness(int value);
+void showPhoto(int index, bool showLoader);
 
 void handleTouch(int x, int y) {
   Serial.printf("Touch: X=%d Y=%d\\n", x, y);
