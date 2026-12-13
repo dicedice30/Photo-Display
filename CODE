@@ -104,17 +104,88 @@ public:
    PCA9557 Out;
    JPEGDEC jpeg;
 
-// Draw each decoded JPEG block directly to the display
+// JPEGDEC reports the original pixel orientation. Rotate each decoded
+// block here because JPEG_AUTO_ROTATE is not implemented by the installed
+// JPEGDEC decoder. Coordinates below are relative to the image's decode origin.
+int renderOriginX = 0;
+int renderOriginY = 0;
+int decodedImageWidth = 0;
+int decodedImageHeight = 0;
+int renderOrientation = 1;
+
+uint16_t rotatedJpegBlock[2048];
 
 int drawJPEG(JPEGDRAW *pDraw) {
-  lcd.pushImage(
-    pDraw->x,
-    pDraw->y,
-    pDraw->iWidth,
-    pDraw->iHeight,
-    pDraw->pPixels
-  );
+  const int blockW = pDraw->iWidth;
+  const int blockH = pDraw->iHeight;
+  if (blockW <= 0 || blockH <= 0 ||
+      blockW * blockH > (int)(sizeof(rotatedJpegBlock) / sizeof(rotatedJpegBlock[0]))) {
+    return 0;
+  }
 
+  // Orientation 1 is the common case: no pixel rearrangement is needed.
+  if (renderOrientation <= 1 || renderOrientation > 8) {
+    lcd.pushImage(pDraw->x, pDraw->y, blockW, blockH, pDraw->pPixels);
+    return 1;
+  }
+
+  int minX = 32767, minY = 32767;
+  int maxX = -1, maxY = -1;
+
+  // First pass: find the destination rectangle for this MCU block.
+  for (int sy = 0; sy < blockH; sy++) {
+    for (int sx = 0; sx < blockW; sx++) {
+      int sourceX = pDraw->x - renderOriginX + sx;
+      int sourceY = pDraw->y - renderOriginY + sy;
+      int dx = 0, dy = 0;
+
+      switch (renderOrientation) {
+        case 2: dx = decodedImageWidth - 1 - sourceX; dy = sourceY; break;
+        case 3: dx = decodedImageWidth - 1 - sourceX; dy = decodedImageHeight - 1 - sourceY; break;
+        case 4: dx = sourceX; dy = decodedImageHeight - 1 - sourceY; break;
+        case 5: dx = sourceY; dy = sourceX; break;
+        case 6: dx = decodedImageHeight - 1 - sourceY; dy = sourceX; break;
+        case 7: dx = decodedImageHeight - 1 - sourceY; dy = decodedImageWidth - 1 - sourceX; break;
+        case 8: dx = sourceY; dy = decodedImageWidth - 1 - sourceX; break;
+        default: dx = sourceX; dy = sourceY; break;
+      }
+
+      if (dx < minX) minX = dx;
+      if (dx > maxX) maxX = dx;
+      if (dy < minY) minY = dy;
+      if (dy > maxY) maxY = dy;
+    }
+  }
+
+  const int outW = maxX - minX + 1;
+  const int outH = maxY - minY + 1;
+  if (outW <= 0 || outH <= 0 || outW * outH > 2048) return 0;
+
+  // Second pass: transpose/flip pixels into the destination block.
+  for (int sy = 0; sy < blockH; sy++) {
+    for (int sx = 0; sx < blockW; sx++) {
+      int sourceX = pDraw->x - renderOriginX + sx;
+      int sourceY = pDraw->y - renderOriginY + sy;
+      int dx = 0, dy = 0;
+
+      switch (renderOrientation) {
+        case 2: dx = decodedImageWidth - 1 - sourceX; dy = sourceY; break;
+        case 3: dx = decodedImageWidth - 1 - sourceX; dy = decodedImageHeight - 1 - sourceY; break;
+        case 4: dx = sourceX; dy = decodedImageHeight - 1 - sourceY; break;
+        case 5: dx = sourceY; dy = sourceX; break;
+        case 6: dx = decodedImageHeight - 1 - sourceY; dy = sourceX; break;
+        case 7: dx = decodedImageHeight - 1 - sourceY; dy = decodedImageWidth - 1 - sourceX; break;
+        case 8: dx = sourceY; dy = decodedImageWidth - 1 - sourceX; break;
+        default: dx = sourceX; dy = sourceY; break;
+      }
+
+      rotatedJpegBlock[(dy - minY) * outW + (dx - minX)] =
+        pDraw->pPixels[sy * blockW + sx];
+    }
+  }
+
+  lcd.pushImage(renderOriginX + minX, renderOriginY + minY,
+                outW, outH, rotatedJpegBlock);
   return 1;
 }
 
@@ -688,6 +759,8 @@ void buildSlideSequence() {
 }
 
 // Decode one JPEG into a target horizontal region, preserving aspect ratio.
+// JPEGDEC's installed decoder does not apply EXIF rotation itself, so the
+// callback performs the orientation transform exactly once.
 bool drawPhotoInRegion(int photoIndex, int regionX, int regionWidth) {
   if (photoIndex < 0 || photoIndex >= photoCount) return false;
   File file = SD.open(photoFiles[photoIndex].c_str(), FILE_READ);
@@ -698,39 +771,58 @@ bool drawPhotoInRegion(int photoIndex, int regionX, int regionWidth) {
     return false;
   }
 
-  // Keep the working color/byte-order settings unchanged.
+  // Preserve the known-good color and byte-order configuration.
   jpeg.setPixelType(RGB565_LITTLE_ENDIAN);
   lcd.setSwapBytes(true);
 
-  int imageWidth = jpeg.getWidth();
-  int imageHeight = jpeg.getHeight();
+  const int sourceWidth = jpeg.getWidth();
+  const int sourceHeight = jpeg.getHeight();
   int orientation = jpeg.getOrientation();
-  if (orientation >= 5 && orientation <= 8) {
-    int temp = imageWidth; imageWidth = imageHeight; imageHeight = temp;
+  if (orientation < 1 || orientation > 8) orientation = 1;
+
+  // Choose the highest decoder resolution that fits after EXIF orientation.
+  const bool swapsAxes = orientation >= 5 && orientation <= 8;
+  const int orientedWidth = swapsAxes ? sourceHeight : sourceWidth;
+  const int orientedHeight = swapsAxes ? sourceWidth : sourceHeight;
+  int scaleDivisor = 1;
+  int options = 0;
+
+  if (orientedWidth > regionWidth || orientedHeight > 415) {
+    scaleDivisor = 2;
+    options = JPEG_SCALE_HALF;
+  }
+  if ((orientedWidth / scaleDivisor > regionWidth) ||
+      (orientedHeight / scaleDivisor > 415)) {
+    scaleDivisor = 4;
+    options = JPEG_SCALE_QUARTER;
+  }
+  if ((orientedWidth / scaleDivisor > regionWidth) ||
+      (orientedHeight / scaleDivisor > 415)) {
+    scaleDivisor = 8;
+    options = JPEG_SCALE_EIGHTH;
   }
 
-  int options = JPEG_AUTO_ROTATE;
-  int outputWidth = imageWidth;
-  int outputHeight = imageHeight;
-  if (outputWidth > regionWidth || outputHeight > 415) {
-    options |= JPEG_SCALE_HALF; outputWidth /= 2; outputHeight /= 2;
-  }
-  if (outputWidth > regionWidth || outputHeight > 415) {
-    options &= ~JPEG_SCALE_HALF;
-    options |= JPEG_SCALE_QUARTER;
-    outputWidth = imageWidth / 4; outputHeight = imageHeight / 4;
-  }
-  if (outputWidth > regionWidth || outputHeight > 415) {
-    options &= ~JPEG_SCALE_QUARTER;
-    options |= JPEG_SCALE_EIGHTH;
-    outputWidth = imageWidth / 8; outputHeight = imageHeight / 8;
-  }
+  const int decodedWidth = sourceWidth / scaleDivisor;
+  const int decodedHeight = sourceHeight / scaleDivisor;
+  const int outputWidth = swapsAxes ? decodedHeight : decodedWidth;
+  const int outputHeight = swapsAxes ? decodedWidth : decodedHeight;
 
-  int x = regionX + (regionWidth - outputWidth) / 2;
-  int y = (415 - outputHeight) / 2;
-  Serial.printf("Photo %d: source %d x %d, EXIF %d; render %d x %d at %d,%d\n",
-                photoIndex + 1, jpeg.getWidth(), jpeg.getHeight(), orientation,
-                outputWidth, outputHeight, x, y);
+  const int x = regionX + (regionWidth - outputWidth) / 2;
+  const int y = (415 - outputHeight) / 2;
+
+  // Set the transform information used by the JPEG block callback.
+  renderOriginX = x;
+  renderOriginY = y;
+  decodedImageWidth = decodedWidth;
+  decodedImageHeight = decodedHeight;
+  renderOrientation = orientation;
+
+  Serial.printf("Photo %d: source %d x %d, EXIF %d; decoded %d x %d; oriented %d x %d at %d,%d\n",
+                photoIndex + 1, sourceWidth, sourceHeight, orientation,
+                decodedWidth, decodedHeight, outputWidth, outputHeight, x, y);
+
+  // Do not pass JPEG_AUTO_ROTATE: this installed JPEGDEC build exposes the
+  // flag but does not implement the rotation in its decoder.
   bool success = jpeg.decode(x, y, options);
   jpeg.close();
   file.close();
