@@ -18,10 +18,11 @@
 // WIFI SETTINGS
 // ==================================================
 
-const char* WIFI_SSID = "KJ Boogies";
-const char* WIFI_PASSWORD = "CHANGE_ME"; // Set locally; never commit the real password.
-
+const char* DEFAULT_WIFI_SSID = "";
 bool wifiConnected = false;
+String wifiSSID;
+String wifiPassword;
+bool webRoutesRegistered = false;
 
 WebServer server(80);
 
@@ -280,13 +281,19 @@ unsigned long lastSlideChange = 0;
 
 bool photoListNeedsRefresh = false;
 
-enum FrameScreen { SCREEN_SLIDESHOW, SCREEN_MENU, SCREEN_PHOTOS, SCREEN_PHOTO_PREVIEW, SCREEN_DELETE_CONFIRM, SCREEN_SETTINGS };
+enum FrameScreen { SCREEN_SLIDESHOW, SCREEN_MENU, SCREEN_PHOTOS, SCREEN_PHOTO_PREVIEW, SCREEN_DELETE_CONFIRM, SCREEN_SETTINGS, SCREEN_WIFI_KEYBOARD };
 FrameScreen frameScreen = SCREEN_SLIDESHOW;
 unsigned long uiOpenedAt = 0;
 unsigned long screenOpenedAt = 0;
 const unsigned long MENU_TIMEOUT = 15000;
 Preferences framePreferences;
 int backlightBrightness = 220;
+enum WifiInputTarget { WIFI_INPUT_NONE, WIFI_INPUT_SSID, WIFI_INPUT_PASSWORD };
+WifiInputTarget wifiInputTarget = WIFI_INPUT_NONE;
+String wifiKeyboardText;
+bool wifiKeyboardSymbols = false;
+bool wifiKeyboardUppercase = true;
+String wifiStatusMessage = "Not connected";
 int galleryPage = 0;
 int gallerySelectedPhoto = -1;
 const int GALLERY_PAGE_SIZE = 6;
@@ -295,55 +302,65 @@ const int GALLERY_PAGE_SIZE = 6;
 // ==================================================
 
 void connectWiFi() {
-
   Serial.println();
-  Serial.println("========== WIFI TEST ==========");
+  Serial.println("========== WIFI CONNECTION ==========");
+
+  wifiSSID = framePreferences.getString("wifi_ssid", DEFAULT_WIFI_SSID);
+  wifiPassword = framePreferences.getString("wifi_pass", "");
+  wifiConnected = false;
 
   WiFi.mode(WIFI_STA);
-
-  Serial.println("Starting Wi-Fi connection...");
-
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  WiFi.disconnect(true, false);
+  delay(150);
+  // ESP32 station mode uses DHCP by default. No static IP is configured.
+  WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
 
   int attempts = 0;
-
-  while (WiFi.status() != WL_CONNECTED && attempts < 30) {
-
-    Serial.print("Wi-Fi status: ");
-    Serial.println(WiFi.status());
-
-    delay(1000);
+  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
+    delay(500);
     attempts++;
   }
 
-  if (WiFi.status() == WL_CONNECTED) {
-
-    wifiConnected = true;
-
-    Serial.println();
+  wifiConnected = (WiFi.status() == WL_CONNECTED);
+  if (wifiConnected) {
+    wifiStatusMessage = "Connected - " + WiFi.localIP().toString();
     Serial.println("WIFI CONNECTED!");
-
-    Serial.print("IP ADDRESS: ");
+    Serial.print("IP ADDRESS (DHCP): ");
     Serial.println(WiFi.localIP());
-
-    Serial.println("WiFi MAC Address:");
-    Serial.println(WiFi.macAddress());
-
     Serial.print("SIGNAL STRENGTH: ");
     Serial.println(WiFi.RSSI());
-
   } else {
-
-    wifiConnected = false;
-
-    Serial.println();
+    wifiStatusMessage = "Connection failed. Check network details.";
     Serial.println("WIFI CONNECTION FAILED");
-
     Serial.print("Final status: ");
     Serial.println(WiFi.status());
   }
+  Serial.println("======================================");
+}
 
-  Serial.println("===============================");
+void startWebServerIfReady() {
+  if (!wifiConnected || !sdCardReady) {
+    if (webServerStarted) {
+      server.stop();
+      webServerStarted = false;
+    }
+    return;
+  }
+
+  if (!webRoutesRegistered) {
+    server.on("/", HTTP_GET, handleRoot);
+    server.on("/upload", HTTP_POST,
+      []() { server.send(200, "text/plain", "Upload received"); },
+      handleFileUpload
+    );
+    webRoutesRegistered = true;
+  }
+  if (!webServerStarted) {
+    server.begin();
+    webServerStarted = true;
+  }
+  Serial.print("PHOTO FRAME WEBSITE: http://");
+  Serial.println(WiFi.localIP());
 }
 
 // ==================================================
@@ -426,6 +443,8 @@ void drawMainMenu();
 void drawPhotoGallery();
 void drawGalleryPreview(int photoIndex);
 void drawBrightnessSettings();
+void drawWifiSettings();
+void drawWifiKeyboard();
 void returnToSlideshow();
 void deleteSelectedPhoto();
 void applyBrightness(int value);
@@ -500,10 +519,82 @@ void handleTouch(int x, int y) {
 
   if(frameScreen == SCREEN_SETTINGS) {
     if(y<85 && x<160) { frameScreen=SCREEN_MENU; drawMainMenu(); }
-    else if(y>=185 && y<=290) {
+    else if(y>=185 && y<=290 && x>=70 && x<=730) {
       applyBrightness(map(constrain(x,90,710),90,710,10,255));
       drawBrightnessSettings();
+    } else if(y>=320 && y<=385) {
+      frameScreen=SCREEN_WIFI_KEYBOARD;
+      wifiInputTarget=WIFI_INPUT_NONE;
+      drawWifiSettings();
     } else if(y>=390) { frameScreen=SCREEN_MENU; drawMainMenu(); }
+    return;
+  }
+
+  if(frameScreen == SCREEN_WIFI_KEYBOARD) {
+    // The Wi-Fi page uses the keyboard screen state only while editing a field.
+    if(wifiInputTarget == WIFI_INPUT_NONE) {
+      if(y<85 && x<160) { frameScreen=SCREEN_SETTINGS; drawBrightnessSettings(); return; }
+      if(y>=115 && y<=185) {
+        wifiInputTarget=WIFI_INPUT_SSID;
+        wifiKeyboardText=wifiSSID;
+        wifiKeyboardSymbols=false;
+        wifiKeyboardUppercase=true;
+        drawWifiKeyboard();
+      } else if(y>=195 && y<=265) {
+        wifiInputTarget=WIFI_INPUT_PASSWORD;
+        wifiKeyboardText=wifiPassword;
+        wifiKeyboardSymbols=false;
+        wifiKeyboardUppercase=true;
+        drawWifiKeyboard();
+      } else if(y>=350 && y<=425) {
+        framePreferences.putString("wifi_ssid",wifiSSID);
+        framePreferences.putString("wifi_pass",wifiPassword);
+        wifiStatusMessage="Connecting...";
+        drawWifiSettings();
+        connectWiFi();
+        startWebServerIfReady();
+        frameScreen=SCREEN_WIFI_KEYBOARD;
+        wifiInputTarget=WIFI_INPUT_NONE;
+        drawWifiSettings();
+      } else if(y>=430) { frameScreen=SCREEN_SETTINGS; drawBrightnessSettings(); }
+      return;
+    }
+
+    const char* rowsLetters[4]={"1234567890","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"};
+    const char* rowsSymbols[4]={"!@#$%^&*()","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"};
+    const int rowY[4]={125,185,245,305};
+    const int rowN[4]={10,10,9,7};
+    for(int r=0;r<4;r++) {
+      int left=(800-rowN[r]*66)/2;
+      if(y>=rowY[r] && y<rowY[r]+48 && x>=left && x<800-left) {
+        int col=(x-left)/66;
+        if(col>=0 && col<rowN[r]) {
+          char c=(wifiKeyboardSymbols?rowsSymbols[r]:rowsLetters[r])[col];
+          if(!wifiKeyboardUppercase && c>='A' && c<='Z') c+=32;
+          int maxLen=(wifiInputTarget==WIFI_INPUT_SSID)?32:63;
+          if(wifiKeyboardText.length()<maxLen) wifiKeyboardText+=c;
+          drawWifiKeyboard();
+        }
+        return;
+      }
+    }
+    if(y>=370 && y<=435) {
+      if(x<170) {
+        wifiKeyboardSymbols=!wifiKeyboardSymbols;
+        drawWifiKeyboard();
+      } else if(x<390) {
+        if(wifiKeyboardText.length()<((wifiInputTarget==WIFI_INPUT_SSID)?32:63)) wifiKeyboardText+=" ";
+        drawWifiKeyboard();
+      } else if(x<570) {
+        if(wifiKeyboardText.length()) wifiKeyboardText.remove(wifiKeyboardText.length()-1);
+        drawWifiKeyboard();
+      } else {
+        if(wifiInputTarget==WIFI_INPUT_SSID) wifiSSID=wifiKeyboardText;
+        else wifiPassword=wifiKeyboardText;
+        wifiInputTarget=WIFI_INPUT_NONE;
+        drawWifiSettings();
+      }
+    }
   }
 }
 
@@ -1581,6 +1672,83 @@ void drawBrightnessSettings() {
   lcd.drawString(pct,375,315);lcd.setTextSize(1);
   lcd.drawString("Touch the slider to adjust brightness.",275,375);
   lcd.drawString("Changes are saved automatically.",305,405);
+  lcd.fillRoundRect(235,430,330,42,8,blue);
+  lcd.setTextColor(white); lcd.setTextSize(1);
+  lcd.drawCentreString("WI-FI NETWORK SETTINGS",400,445,1);
+} 
+
+void drawWifiSettings() {
+  DisplayFrameScope displayFrame;
+  lcd.fillScreen(lcd.color565(18,22,27));
+  lcd.setTextColor(white); lcd.setTextSize(3);
+  lcd.drawString("WI-FI SETTINGS",250,22);
+  lcd.setTextSize(2); lcd.drawString("< BACK",25,35);
+
+  lcd.setTextSize(1); lcd.setTextColor(lcd.color565(180,190,200));
+  lcd.drawString("NETWORK NAME (SSID)",70,95);
+  lcd.drawRoundRect(65,115,670,62,10,white);
+  lcd.setTextSize(2); lcd.setTextColor(white);
+  String ssidLabel=wifiSSID.length()?wifiSSID:"Tap to enter network name";
+  if(ssidLabel.length()>35) ssidLabel=ssidLabel.substring(0,32)+"...";
+  lcd.drawString(ssidLabel,85,135);
+
+  lcd.setTextSize(1); lcd.setTextColor(lcd.color565(180,190,200));
+  lcd.drawString("PASSWORD",70,190);
+  lcd.drawRoundRect(65,210,670,62,10,white);
+  lcd.setTextSize(2); lcd.setTextColor(white);
+  String masked="";
+  for(size_t i=0;i<wifiPassword.length();i++) masked+="*";
+  lcd.drawString(wifiPassword.length()?masked:"Tap to enter password",85,230);
+
+  lcd.setTextSize(2);
+  lcd.drawString("IP ADDRESS: AUTOMATIC (DHCP)",95,300);
+  lcd.setTextSize(1);
+  lcd.drawString("The router assigns the frame an IP address automatically.",95,330);
+
+  lcd.fillRoundRect(250,365,300,58,10,green);
+  lcd.setTextSize(2); lcd.drawString("SAVE & CONNECT",292,383);
+  lcd.setTextSize(1);
+  lcd.setTextColor(wifiConnected?green:lcd.color565(240,190,100));
+  String status=wifiStatusMessage;
+  if(status.length()>78) status=status.substring(0,75)+"...";
+  lcd.drawString(status,80,445);
+}
+
+void drawWifiKeyboard() {
+  DisplayFrameScope displayFrame;
+  lcd.fillScreen(lcd.color565(18,22,27));
+  lcd.setTextColor(white); lcd.setTextSize(2);
+  lcd.drawString(wifiInputTarget==WIFI_INPUT_SSID?"ENTER NETWORK NAME":"ENTER WI-FI PASSWORD",190,18);
+  lcd.drawRoundRect(35,55,730,48,8,white);
+  String shown=wifiKeyboardText;
+  if(shown.length()>62) shown="..."+shown.substring(shown.length()-59);
+  lcd.setTextSize(2); lcd.drawString(shown,50,70);
+
+  const char* rowsLetters[4]={"1234567890","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"};
+  const char* rowsSymbols[4]={"!@#$%^&*()","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"};
+  const int rowY[4]={125,185,245,305};
+  const int rowN[4]={10,10,9,7};
+  for(int r=0;r<4;r++) {
+    int left=(800-rowN[r]*66)/2;
+    const char* row=wifiKeyboardSymbols?rowsSymbols[r]:rowsLetters[r];
+    for(int c=0;c<rowN[r];c++) {
+      int x=left+c*66;
+      lcd.fillRoundRect(x,rowY[r],60,48,6,lcd.color565(48,57,65));
+      lcd.setTextColor(white); lcd.setTextSize(2);
+      char key[2]={row[c],0};
+      if(!wifiKeyboardUppercase && key[0]>='A' && key[0]<='Z') key[0]+=32;
+      lcd.drawCentreString(key,x+30,rowY[r]+14,1);
+    }
+  }
+  lcd.fillRoundRect(20,375,145,58,8,blue);
+  lcd.fillRoundRect(180,375,200,58,8,lcd.color565(48,57,65));
+  lcd.fillRoundRect(395,375,155,58,8,lcd.color565(135,55,55));
+  lcd.fillRoundRect(565,375,215,58,8,green);
+  lcd.setTextSize(1); lcd.setTextColor(white);
+  lcd.drawCentreString(wifiKeyboardSymbols?"ABC":"123 / #",92,398,1);
+  lcd.drawCentreString("SPACE",280,398,1);
+  lcd.drawCentreString("DELETE",472,398,1);
+  lcd.drawCentreString("DONE",672,398,1);
 }
 
 void deleteSelectedPhoto() {
@@ -1698,25 +1866,7 @@ void setup() {
     scanPhotos();
   }
 
-  if (wifiConnected && sdCardReady) {
-    server.on("/", HTTP_GET, handleRoot);
-    server.on("/upload", HTTP_POST,
-      []() {
-        server.send(200, "text/plain", "Upload received");
-      },
-      handleFileUpload
-    );
-    server.begin();
-    webServerStarted = true;
-
-    Serial.println("==============================");
-    Serial.println("PHOTO FRAME WEBSITE READY");
-    Serial.print("Open: http://");
-    Serial.println(WiFi.localIP());
-    Serial.println("==============================");
-  } else {
-    Serial.println("Web server not started. Check Wi-Fi and SD card.");
-  }
+  startWebServerIfReady();
 
   // Always show the Christmas greeting at power-on when its SD assets exist.
   playStartupAnimation();
