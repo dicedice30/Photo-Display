@@ -527,11 +527,11 @@ void handleTouch(int x, int y) {
     else if(y>=185 && y<=290 && x>=70 && x<=730) {
       applyBrightness(map(constrain(x,90,710),90,710,10,255));
       drawBrightnessSettings();
-    } else if(y>=420 && y<=480) {
+    } else if(y>=335 && y<=415) {
       frameScreen=SCREEN_WIFI_KEYBOARD;
       wifiInputTarget=WIFI_INPUT_NONE;
       drawWifiSettings();
-    } else if(y>=390) { frameScreen=SCREEN_MENU; drawMainMenu(); }
+    } else if(y>=430) { frameScreen=SCREEN_MENU; drawMainMenu(); }
     return;
   }
 
@@ -1699,10 +1699,16 @@ void drawBrightnessSettings() {
   lcd.setTextSize(2);lcd.drawString("DIM",90,270);lcd.drawString("BRIGHT",650,270);
   lcd.drawString(pct,375,315);lcd.setTextSize(1);
   lcd.drawString("Touch the slider to adjust brightness.",275,375);
-  lcd.drawString("Changes are saved automatically.",305,405);
-  lcd.fillRoundRect(235,430,330,42,8,blue);
-  lcd.setTextColor(white); lcd.setTextSize(1);
-  lcd.drawString("WI-FI NETWORK SETTINGS",285,445);
+  lcd.drawString("Changes are saved automatically.",305,305);
+
+  // Dedicated, high-visibility Wi-Fi entry point, kept clear of the
+  // brightness slider and positioned comfortably inside the touch area.
+  lcd.fillRoundRect(175,350,450,68,12,blue);
+  lcd.drawRoundRect(175,350,450,68,12,white);
+  lcd.setTextColor(white); lcd.setTextSize(2);
+  lcd.drawString("WI-FI NETWORK SETTINGS",235,373);
+  lcd.setTextSize(1);
+  lcd.drawString("Configure network name, password and automatic IP",220,430);
 } 
 
 void drawWifiSettings() {
