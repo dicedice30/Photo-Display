@@ -2003,13 +2003,7 @@ void returnToSlideshow() {
   // Restore the unmodified photo underneath the temporary menu overlay.
   if(slideBufferReady && currentSlideBuffer) {
     lcd.pushImage(0,0,SCREEN_WIDTH,PHOTO_AREA_HEIGHT,currentSlideBuffer);
-    if(currentPhoto>=0 && currentPhoto<slideCount) {
-      if(slideIsLandscape[currentPhoto]) drawPhotoMetadata(slideLeft[currentPhoto],0,SCREEN_WIDTH);
-      else if(slideRight[currentPhoto]>=0) {
-        drawPhotoMetadata(slideLeft[currentPhoto],0,SCREEN_WIDTH/2);
-        drawPhotoMetadata(slideRight[currentPhoto],SCREEN_WIDTH/2,SCREEN_WIDTH/2);
-      } else drawPhotoMetadata(slideLeft[currentPhoto],0,SCREEN_WIDTH);
-    }
+    // drawPhotoControls() redraws the cached metadata and transport icons.
   }
   drawPhotoControls();
 }
