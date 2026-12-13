@@ -123,7 +123,17 @@ bool fingerDown = false;
 bool slideshowPaused = false;
 
 int photoNumber = 1;
+#define MAX_PHOTOS 100
 
+String photoFiles[MAX_PHOTOS];
+
+int photoCount = 0;
+int currentPhoto = 0;
+
+const unsigned long SLIDE_INTERVAL = 15000;
+unsigned long lastSlideChange = 0;
+
+bool photoListNeedsRefresh = false;
 // ==================================================
 // WIFI CONNECTION
 // ==================================================
@@ -254,42 +264,48 @@ void drawInterface() {
 // TOUCHSCREEN INPUT
 // ==================================================
 
+
 void handleTouch(int x, int y) {
 
   Serial.printf("Touch: X=%d Y=%d\n", x, y);
 
-  if (y >= 350 && y <= 450) {
+  if (y >= 410 && y <= 480) {
 
-    if (x >= 40 && x <= 250) {
+    // Previous
+    if (x >= 35 && x <= 255) {
+      if (photoCount > 0) {
+        int previous = currentPhoto - 1;
 
-      photoNumber--;
+        if (previous < 0) {
+          previous = photoCount - 1;
+        }
 
-      if (photoNumber < 1) {
-        photoNumber = 1;
+        showPhoto(previous);
       }
-
-      Serial.println("Previous photo");
     }
 
-    else if (x >= 295 && x <= 505) {
-
+    // Pause / Play
+    else if (x >= 290 && x <= 510) {
       slideshowPaused = !slideshowPaused;
 
       Serial.println(
         slideshowPaused ? "Slideshow paused" : "Slideshow playing"
       );
+
+      lastSlideChange = millis();
+      drawPhotoControls();
     }
 
-    else if (x >= 550 && x <= 760) {
-
-      photoNumber++;
-
-      Serial.println("Next photo");
+    // Next
+    else if (x >= 545 && x <= 765) {
+      if (photoCount > 0) {
+        int next = (currentPhoto + 1) % photoCount;
+        showPhoto(next);
+      }
     }
-
-    drawInterface();
   }
 }
+
 
 void handleRoot() {
   String html = R"rawliteral(
@@ -443,11 +459,15 @@ void handleFileUpload() {
   }
 
   else if (upload.status == UPLOAD_FILE_END) {
-    if (uploadFile) {
-      uploadFile.close();
-      Serial.printf("Upload complete: %u bytes\n", upload.totalSize);
-    }
+  if (uploadFile) {
+    uploadFile.close();
+
+    Serial.printf("Upload complete: %u bytes\n",
+                  upload.totalSize);
+
+    photoListNeedsRefresh = true;
   }
+}
 
   else if (upload.status == UPLOAD_FILE_ABORTED) {
     if (uploadFile) uploadFile.close();
@@ -455,66 +475,211 @@ void handleFileUpload() {
   }
 }
 
-void showFirstPhoto() {
+
+bool readJpegDimensions(const char* path, int &width, int &height) {
+  File file = SD.open(path, FILE_READ);
+
+  if (!file) return false;
+
+  while (file.available()) {
+    int value = file.read();
+
+    if (value != 0xFF) continue;
+
+    int marker;
+    do {
+      marker = file.read();
+    } while (marker == 0xFF && file.available());
+
+    if (marker < 0 || marker == 0xD9 || marker == 0xDA) {
+      break;
+    }
+
+    // Markers without a length field
+    if (marker == 0xD8 || marker == 0x01 ||
+        (marker >= 0xD0 && marker <= 0xD7)) {
+      continue;
+    }
+
+    int high = file.read();
+    int low = file.read();
+
+    if (high < 0 || low < 0) break;
+
+    int segmentLength = (high << 8) | low;
+
+    bool isSOF =
+      marker == 0xC0 || marker == 0xC1 ||
+      marker == 0xC2 || marker == 0xC3 ||
+      marker == 0xC5 || marker == 0xC6 ||
+      marker == 0xC7 || marker == 0xC9 ||
+      marker == 0xCA || marker == 0xCB ||
+      marker == 0xCD || marker == 0xCE ||
+      marker == 0xCF;
+
+    if (isSOF && segmentLength >= 7) {
+      file.read(); // Precision
+
+      int h1 = file.read();
+      int h2 = file.read();
+      int w1 = file.read();
+      int w2 = file.read();
+
+      if (h1 < 0 || h2 < 0 || w1 < 0 || w2 < 0) {
+        file.close();
+        return false;
+      }
+
+      height = (h1 << 8) | h2;
+      width = (w1 << 8) | w2;
+
+      file.close();
+      return width > 0 && height > 0;
+    }
+
+    file.seek(file.position() + segmentLength - 2);
+  }
+
+  file.close();
+  return false;
+}
+
+
+// Find every JPEG inside /photos
+void scanPhotos() {
+  photoCount = 0;
+
   File folder = SD.open("/photos");
 
   if (!folder || !folder.isDirectory()) {
-    Serial.println("Could not open /photos folder.");
+    Serial.println("Could not scan /photos");
     return;
   }
 
-  File photo = folder.openNextFile();
+  File entry = folder.openNextFile();
 
-  while (photo) {
-    if (!photo.isDirectory()) {
-      String filename = String(photo.name());
-      String lowerName = filename;
+  while (entry && photoCount < MAX_PHOTOS) {
+    if (!entry.isDirectory()) {
+      String path = String(entry.name());
+      String lowerName = path;
       lowerName.toLowerCase();
 
       if (lowerName.endsWith(".jpg") ||
           lowerName.endsWith(".jpeg")) {
 
-        String path = filename;
-
         if (!path.startsWith("/")) {
           path = "/photos/" + path;
         }
 
-        photo.close();
-        folder.close();
+        photoFiles[photoCount] = path;
+        photoCount++;
 
-        Serial.println("Displaying: " + path);
-
-        lcd.fillScreen(TFT_BLACK);
-
-        bool success = lcd.drawJpgFile(
-        SD,
-        path.c_str(),
-        0,
-        0,
-        800,
-        480,
-        0,
-        0,
-        0.5f,
-        0.5f
-        );
-
-        Serial.println(success ?
-          "JPEG displayed successfully." :
-          "JPEG display failed.");
-
-        return;
+        Serial.println("Found photo: " + path);
       }
     }
 
-    photo.close();
-    photo = folder.openNextFile();
+    entry.close();
+    entry = folder.openNextFile();
   }
 
   folder.close();
-  Serial.println("No JPEG photos found.");
+
+  Serial.printf("Total photos found: %d\n", photoCount);
 }
+
+
+// Draw the touchscreen controls over the photograph
+void drawPhotoControls() {
+  lcd.fillRect(0, 415, 800, 65, black);
+
+  drawButton(35, 420, 220, 55, "PREVIOUS", blue);
+
+  drawButton(
+    290, 420, 220, 55,
+    slideshowPaused ? "PLAY" : "PAUSE",
+    green
+  );
+
+  drawButton(545, 420, 220, 55, "NEXT", blue);
+}
+
+
+// Display a photograph with its original proportions
+void showPhoto(int index) {
+  if (photoCount == 0) {
+    lcd.fillScreen(black);
+    lcd.setTextColor(white);
+    lcd.setTextSize(3);
+    lcd.drawString("NO PHOTOS FOUND", 240, 200);
+    return;
+  }
+
+  if (index < 0 || index >= photoCount) return;
+
+  currentPhoto = index;
+  photoNumber = currentPhoto + 1;
+
+  String path = photoFiles[currentPhoto];
+
+  Serial.println();
+  Serial.println("Displaying: " + path);
+
+  int imageWidth = 0;
+  int imageHeight = 0;
+
+  lcd.fillScreen(black);
+
+  if (!readJpegDimensions(path.c_str(),
+                          imageWidth, imageHeight)) {
+    Serial.println("Could not read JPEG dimensions.");
+    return;
+  }
+
+  Serial.printf("Original dimensions: %d x %d\n",
+                imageWidth, imageHeight);
+
+  // Calculate the scale needed to fit the entire image
+  float scaleX = (float)SCREEN_WIDTH / imageWidth;
+  float scaleY = (float)SCREEN_HEIGHT / imageHeight;
+
+  float scale = min(scaleX, scaleY);
+
+  // Calculate centered position
+  int displayWidth = (int)(imageWidth * scale + 0.5f);
+  int displayHeight = (int)(imageHeight * scale + 0.5f);
+
+  int x = (SCREEN_WIDTH - displayWidth) / 2;
+  int y = (SCREEN_HEIGHT - displayHeight) / 2;
+
+  Serial.printf("Display size: %d x %d\n",
+                displayWidth, displayHeight);
+
+  // LovyanGFX accepts floating-point JPEG scaling
+  bool success = lcd.drawJpgFile(
+    SD,
+    path.c_str(),
+    x,
+    y,
+    0,
+    0,
+    0,
+    0,
+    scale,
+    scale
+  );
+
+  Serial.println(success ?
+    "JPEG displayed successfully." :
+    "JPEG display failed.");
+
+  drawPhotoControls();
+
+  Serial.printf("Photo %d of %d\n",
+                currentPhoto + 1, photoCount);
+
+  lastSlideChange = millis();
+}
+
 
 // ==================================================
 // SETUP
@@ -616,8 +781,20 @@ if (wifiConnected && sdCardReady) {
     },
     handleFileUpload
   );
-  showFirstPhoto();
   server.begin();
+
+  scanPhotos();
+
+  if (photoCount > 0) {
+  showPhoto(0);
+} else {
+  lcd.fillScreen(black);
+  lcd.setTextColor(white);
+  lcd.setTextSize(3);
+  lcd.drawString("UPLOAD PHOTOS TO BEGIN", 130, 220);
+}
+
+lastSlideChange = millis();
   webServerStarted = true;
 
   Serial.println("==============================");
@@ -639,15 +816,48 @@ else {
 
 void loop() {
 
-
+  // Keep the website running
   if (webServerStarted) {
-  server.handleClient();
+    server.handleClient();
   }
 
+  // Refresh the photo list after uploads
+  if (photoListNeedsRefresh) {
+
+    photoListNeedsRefresh = false;
+
+    Serial.println("Refreshing photo list...");
+
+    scanPhotos();
+
+    if (photoCount > 0) {
+      if (currentPhoto >= photoCount) {
+        currentPhoto = 0;
+      }
+
+      showPhoto(currentPhoto);
+    } else {
+      lcd.fillScreen(black);
+      lcd.setTextColor(white);
+      lcd.setTextSize(3);
+      lcd.drawString("UPLOAD PHOTOS TO BEGIN", 130, 220);
+    }
+  }
+
+  // Automatic slideshow
+  if (!slideshowPaused &&
+      photoCount > 1 &&
+      millis() - lastSlideChange >= SLIDE_INTERVAL) {
+
+    int next = (currentPhoto + 1) % photoCount;
+
+    showPhoto(next);
+  }
+
+  // Touchscreen
   bool touched = touch_touched();
 
   if (touched && !fingerDown) {
-
     fingerDown = true;
 
     handleTouch(touch_last_x, touch_last_y);
