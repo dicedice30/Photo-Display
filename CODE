@@ -1680,7 +1680,7 @@ void drawBrightnessSettings() {
   lcd.drawString("Changes are saved automatically.",305,405);
   lcd.fillRoundRect(235,430,330,42,8,blue);
   lcd.setTextColor(white); lcd.setTextSize(1);
-  lcd.drawCentreString("WI-FI NETWORK SETTINGS",400,445,1);
+  lcd.drawString("WI-FI NETWORK SETTINGS",285,445);
 } 
 
 void drawWifiSettings() {
