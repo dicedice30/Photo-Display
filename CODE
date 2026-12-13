@@ -116,20 +116,12 @@ public:
 
    LGFX lcd;
 
-// Helvetica-style UI typography using LovyanGFX's bundled FreeSans family.
-// FreeSans is a clean, metrically familiar sans-serif alternative to Helvetica.
+// Use LovyanGFX's built-in sans-serif bitmap font. The existing screen
+// coordinates were designed around compact bitmap text, not large point fonts.
 void setUIFont(uint8_t size, bool bold = false) {
-  switch (size) {
-    case 1:
-      lcd.setFont(bold ? &fonts::FreeSansBold12pt7b : &fonts::FreeSans12pt7b);
-      break;
-    case 2:
-      lcd.setFont(bold ? &fonts::FreeSansBold18pt7b : &fonts::FreeSans18pt7b);
-      break;
-    default:
-      lcd.setFont(bold ? &fonts::FreeSansBold24pt7b : &fonts::FreeSans24pt7b);
-      break;
-  }
+  (void)bold;
+  lcd.setFont(&fonts::Font0);
+  lcd.setTextSize(size < 1 ? 1 : (size > 3 ? 3 : size));
 }
 
 uint8_t *displayFrameBuffers[2] = { nullptr, nullptr };
@@ -224,89 +216,57 @@ bool allocateSlideBuffers() {
   return true;
 }
 
-// Animated puppy loading indicator. The small background patch is saved once,
-// restored between frames, and finally replaced by the completed photo.
-bool puppyLoaderEnabled = false;
-bool puppyLoaderBackgroundSaved = false;
-unsigned long puppyLoaderLastFrame = 0;
-uint8_t puppyLoaderFrame = 0;
+// One-shot puppy loading indicator. It is drawn only once before JPEG
+// decoding; no framebuffer swaps or drawing occur inside the JPEG callback.
 const int PUPPY_X = 310, PUPPY_Y = 180, PUPPY_W = 180, PUPPY_H = 120;
 uint16_t puppyLoaderBackground[PUPPY_W * PUPPY_H];
+bool puppyLoaderBackgroundSaved = false;
 
-void drawPuppyLoadingFrame() {
-  if (!puppyLoaderEnabled || millis() - puppyLoaderLastFrame < 90) return;
-  puppyLoaderLastFrame = millis();
-
+void beginPuppyLoader() {
   if (!displayFrameBuffersReady) return;
   uint16_t *front = (uint16_t *)displayFrameBuffers[displayFrontIndex];
-  if (!puppyLoaderBackgroundSaved) {
-    for (int row = 0; row < PUPPY_H; ++row) {
-      memcpy(&puppyLoaderBackground[row * PUPPY_W],
-             front + (PUPPY_Y + row) * SCREEN_WIDTH + PUPPY_X,
-             PUPPY_W * sizeof(uint16_t));
-    }
-    puppyLoaderBackgroundSaved = true;
+  for (int row = 0; row < PUPPY_H; ++row) {
+    memcpy(&puppyLoaderBackground[row * PUPPY_W],
+           front + (PUPPY_Y + row) * SCREEN_WIDTH + PUPPY_X,
+           PUPPY_W * sizeof(uint16_t));
   }
+  puppyLoaderBackgroundSaved = true;
 
   DisplayFrameScope frame;
-  lcd.pushImage(PUPPY_X, PUPPY_Y, PUPPY_W, PUPPY_H, puppyLoaderBackground);
-
   const uint16_t forest = lcd.color565(18, 55, 42);
   const uint16_t cream = lcd.color565(255, 248, 226);
   const uint16_t gold = lcd.color565(231, 177, 75);
-  const int wag = puppyLoaderFrame % 3;
-  const int bob = (puppyLoaderFrame % 2) ? 2 : 0;
-
-  // Soft, high-contrast badge and a simple puppy silhouette.
   lcd.fillRoundRect(PUPPY_X + 8, PUPPY_Y + 4, 164, 108, 18, forest);
-  lcd.fillEllipse(PUPPY_X + 82, PUPPY_Y + 58 + bob, 32, 20, cream); // body
-  lcd.fillCircle(PUPPY_X + 119, PUPPY_Y + 43 + bob, 20, cream);     // head
-  lcd.fillTriangle(PUPPY_X + 111, PUPPY_Y + 29 + bob,
-                   PUPPY_X + 101, PUPPY_Y + 10 + bob,
-                   PUPPY_X + 124, PUPPY_Y + 24 + bob, cream);      // ear
-  lcd.fillEllipse(PUPPY_X + 137, PUPPY_Y + 49 + bob, 12, 8, cream); // muzzle
-  lcd.fillCircle(PUPPY_X + 145, PUPPY_Y + 47 + bob, 3, forest);    // nose
-  lcd.fillRoundRect(PUPPY_X + 57, PUPPY_Y + 68 + bob, 10, 22, 4, cream);
-  lcd.fillRoundRect(PUPPY_X + 91, PUPPY_Y + 68 + bob, 10, 22, 4, cream);
-  lcd.fillRoundRect(PUPPY_X + 119, PUPPY_Y + 60 + bob, 9, 22, 4, cream);
-
-  // Three tail positions create a clear side-to-side wag.
-  if (wag == 0) {
-    lcd.fillTriangle(PUPPY_X + 53, PUPPY_Y + 51 + bob,
-                     PUPPY_X + 31, PUPPY_Y + 26,
-                     PUPPY_X + 43, PUPPY_Y + 58 + bob, gold);
-  } else if (wag == 1) {
-    lcd.fillTriangle(PUPPY_X + 53, PUPPY_Y + 51 + bob,
-                     PUPPY_X + 22, PUPPY_Y + 50,
-                     PUPPY_X + 45, PUPPY_Y + 62 + bob, gold);
-  } else {
-    lcd.fillTriangle(PUPPY_X + 53, PUPPY_Y + 51 + bob,
-                     PUPPY_X + 31, PUPPY_Y + 78,
-                     PUPPY_X + 43, PUPPY_Y + 58 + bob, gold);
-  }
-
+  lcd.fillEllipse(PUPPY_X + 82, PUPPY_Y + 58, 32, 20, cream);
+  lcd.fillCircle(PUPPY_X + 119, PUPPY_Y + 43, 20, cream);
+  lcd.fillTriangle(PUPPY_X + 111, PUPPY_Y + 29,
+                   PUPPY_X + 101, PUPPY_Y + 10,
+                   PUPPY_X + 124, PUPPY_Y + 24, cream);
+  lcd.fillEllipse(PUPPY_X + 137, PUPPY_Y + 49, 12, 8, cream);
+  lcd.fillCircle(PUPPY_X + 145, PUPPY_Y + 47, 3, forest);
+  lcd.fillRoundRect(PUPPY_X + 57, PUPPY_Y + 68, 10, 22, 4, cream);
+  lcd.fillRoundRect(PUPPY_X + 91, PUPPY_Y + 68, 10, 22, 4, cream);
+  lcd.fillRoundRect(PUPPY_X + 119, PUPPY_Y + 60, 9, 22, 4, cream);
+  // Tail held in a raised wagging pose while the image loads.
+  lcd.fillTriangle(PUPPY_X + 53, PUPPY_Y + 51,
+                   PUPPY_X + 31, PUPPY_Y + 26,
+                   PUPPY_X + 43, PUPPY_Y + 58, gold);
   lcd.setTextColor(cream);
   setUIFont(1, true);
   lcd.setTextDatum(MC_DATUM);
   lcd.drawString("LOADING PHOTO", PUPPY_X + PUPPY_W / 2, PUPPY_Y + 96);
   lcd.setTextDatum(TL_DATUM);
-  puppyLoaderFrame++;
 }
 
-void beginPuppyLoader() {
-  puppyLoaderBackgroundSaved = false;
-  puppyLoaderLastFrame = 0;
-  puppyLoaderFrame = 0;
-  puppyLoaderEnabled = true;
-}
-
-void endPuppyLoader() {
-  puppyLoaderEnabled = false;
+void endPuppyLoader(bool restoreBackground) {
+  if (restoreBackground && puppyLoaderBackgroundSaved && displayFrameBuffersReady) {
+    DisplayFrameScope frame;
+    lcd.pushImage(PUPPY_X, PUPPY_Y, PUPPY_W, PUPPY_H, puppyLoaderBackground);
+  }
   puppyLoaderBackgroundSaved = false;
 }
 
 int drawJPEG(JPEGDRAW *pDraw) {
-  drawPuppyLoadingFrame();
   if (!renderBuffer || renderTargetWidth <= 0 || renderTargetHeight <= 0) return 0;
 
   for (int sy = 0; sy < pDraw->iHeight; sy++) {
@@ -1731,7 +1691,7 @@ void showPhoto(int index) {
     return;
   }
 
-  // Decode off-screen while the puppy animates over the current photo.
+  // Show a single loading indicator, then decode without touching the display.
   beginPuppyLoader();
   const size_t frameBytes = (size_t)SCREEN_WIDTH * PHOTO_AREA_HEIGHT * sizeof(uint16_t);
   memset(nextSlideBuffer, 0, frameBytes);
@@ -1747,7 +1707,7 @@ void showPhoto(int index) {
     success = drawPhotoInRegion(slideLeft[index], 0, SCREEN_WIDTH);
   }
 
-  endPuppyLoader();
+  endPuppyLoader(!success);
 
   if (success) {
     {
@@ -1875,7 +1835,7 @@ void drawGalleryPreview(int photoIndex) {
   memset(nextSlideBuffer,0,bytes);
   beginPuppyLoader();
   bool previewLoaded = drawPhotoInRegion(photoIndex,0,SCREEN_WIDTH);
-  endPuppyLoader();
+  endPuppyLoader(!previewLoaded);
   {
     DisplayFrameScope displayFrame;
     if(previewLoaded) {
