@@ -726,7 +726,7 @@ void handleTouch(int x, int y) {
   const char* rowsSymbols[4] = {
     "!@#$%^&*()",
     "-_=+[]{}<>",
-    ";:'. ,?/~+",
+    ";:'.,?/~+",
     "\\|~^%&*"
   };
     const int rowY[4]={125,185,245,305};
