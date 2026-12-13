@@ -723,7 +723,12 @@ void handleTouch(int x, int y) {
     }
 
     const char* rowsLetters[4]={"1234567890","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"};
-  const char* rowsSymbols[4]={"!@#$%^&*()","-_=+[]{}<>",";:'.,?/~+","\\|~^%&*"};
+  const char* rowsSymbols[4] = {
+    "!@#$%^&*()",
+    "-_=+[]{}<>",
+    ";:'. ,?/~+",
+    "\\|~^%&*"
+  };
     const int rowY[4]={125,185,245,305};
     const int rowN[4]={10,10,9,7};
     for(int r=0;r<4;r++) {
