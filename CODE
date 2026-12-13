@@ -1508,6 +1508,7 @@ if (wifiConnected && sdCardReady) {
   if (slideCount > 0) {
   showPhoto(0);
 } else {
+  DisplayFrameScope displayFrame;
   lcd.fillScreen(black);
   lcd.setTextColor(white);
   lcd.setTextSize(3);
@@ -1556,6 +1557,7 @@ void loop() {
         showPhoto(currentPhoto);
       }
     } else {
+      DisplayFrameScope displayFrame;
       lcd.fillScreen(black);
       lcd.setTextColor(white);
       lcd.setTextSize(3);
