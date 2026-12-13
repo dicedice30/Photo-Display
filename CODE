@@ -625,7 +625,7 @@ void handleTouch(int x, int y) {
   }
 
   if (frameScreen == SCREEN_WIFI_QR) {
-    if (y >= 375 && y <= 460) {
+    if ((y < 85 && x < 160) || (y >= 375 && y <= 460)) {
       frameScreen=SCREEN_WIFI_KEYBOARD;
       wifiInputTarget=WIFI_INPUT_NONE;
       drawWifiSettings();
@@ -1748,7 +1748,7 @@ void drawPhotoGallery() {
     lcd.setTextSize(1); lcd.setTextColor(muted); lcd.drawString("Add photos using the frame's website.",245,255);
   }
   for(int i=0;i<GALLERY_PAGE_SIZE;i++){
-    int p=galleryPage*GALLERY_PAGE_SIZE+i; if(p>=photoCount) break; int y=120+i*46;
+    int p=galleryPage*GALLERY_PAGE_SIZE+i; if(p>=photoCount) break; int y=94+i*48;
     lcd.fillRoundRect(35,y,730,40,8,lcd.color565(250,248,240)); lcd.drawRoundRect(35,y,730,40,8,lcd.color565(205,211,198));
     lcd.setTextColor(ink); lcd.setTextSize(2); String label=String(p+1)+".  "+photoFiles[p];
     if(label.length()>52) label=label.substring(0,49)+"...";
