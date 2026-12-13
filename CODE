@@ -1950,26 +1950,26 @@ void showPhoto(int index, bool showLoader = false) {
   if (success) {
     {
       DisplayFrameScope displayFrame;
-    if (!slideBufferReady) {
+      // Present the fully decoded slide in one framebuffer update.
       lcd.pushImage(0, 0, SCREEN_WIDTH, PHOTO_AREA_HEIGHT, nextSlideBuffer);
-    } else {
-      // Present the fully decoded slide in one update to avoid visible
-      // tearing/twitching from multiple unsynchronized full-screen fade passes.
-      lcd.pushImage(0, 0, SCREEN_WIDTH, PHOTO_AREA_HEIGHT, nextSlideBuffer);
-    }
-    }
-    memcpy(currentSlideBuffer, nextSlideBuffer, frameBytes);
-    slideBufferReady = true;
-    currentPhoto = index;
-    photoNumber = currentPhoto + 1;
 
-    // drawPhotoControls() restores the strip and adds cached metadata in
-    // the same framebuffer presentation, avoiding an extra full-screen swap.
+      // The old current buffer becomes the next decode target. Swapping
+      // pointers replaces a 768 KB memcpy on every successful transition.
+      uint16_t *previousCurrent = currentSlideBuffer;
+      currentSlideBuffer = nextSlideBuffer;
+      nextSlideBuffer = previousCurrent;
+      slideBufferReady = true;
+      currentPhoto = index;
+      photoNumber = currentPhoto + 1;
+
+      // Nested scopes are balanced by begin/endDisplayFrame; controls,
+      // metadata, and the photo are committed in this single VSYNC swap.
+      drawPhotoControls();
+    }
   } else {
     Serial.println("New slide failed to decode; keeping previous slide visible.");
+    drawPhotoControls();
   }
-
-  drawPhotoControls();
   Serial.printf("Slideshow state %d of %d | %s | total %lu ms | heap %u | PSRAM %u\n",
                 currentPhoto + 1, slideCount,
                 success ? "JPEG decoded successfully." : "JPEG decoding failed.",
