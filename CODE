@@ -515,7 +515,7 @@ void handleRoot() {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#102d24">
-  <title>Frame Studio</title>
+  <title>Photo Frame</title>
   <style>
     :root { color-scheme: light; --forest:#173f32; --green:#2e7657; --cream:#f5f2e9; --ink:#1e3029; --muted:#748078; }
     * { box-sizing:border-box; }
@@ -575,14 +575,14 @@ void handleRoot() {
     <header>
       <div class="brand">
         <div class="mark">▣</div>
-        <div><div class="brand-name">Frame Studio</div><div class="brand-sub">Your memories, on display.</div></div>
+        <div><div class="brand-name">Photo Frame</div><div class="brand-sub">Home photo library</div></div>
       </div>
       <div class="status-pill"><span class="dot"></span> Frame connected</div>
     </header>
     <section class="hero">
-      <div class="eyebrow">Photo frame companion</div>
-      <h1>A little more<br>life on your wall.</h1>
-      <p class="intro">Add your favorite moments to the frame. Drop in a batch of photos and we'll send them straight to your slideshow.</p>
+      <div class="eyebrow">Joshua 24:15 · King James Version</div>
+      <h1>As for me and my house,<br>we will serve the LORD.</h1>
+      <p class="intro">Upload photos to your frame.</p>
     </section>
     <section class="panel">
       <div class="panel-top"><h2>Add photos</h2><span class="hint">JPG, JPEG or PNG</span></div>
