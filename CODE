@@ -2137,8 +2137,8 @@ void setup() {
   black = lcd.color565(0, 0, 0);
   white = lcd.color565(255, 255, 255);
   gray = lcd.color565(55, 55, 55);
-  green = lcd.color565(0, 130, 70);
-  blue = lcd.color565(30, 90, 180);
+  green = lcd.color565(20, 58, 43);  // Forest green
+  blue = lcd.color565(112, 55, 39);    // Cherry wood; no blue UI elements
 
   // Connect to Wi-Fi and prepare the website before the startup greeting.
   connectWiFi();
