@@ -224,7 +224,7 @@ const int FADE_STEPS = 4;
 const int FADE_FRAME_DELAY_MS = 18;
 
 bool allocateSlideBuffers() {
-  if (currentSlideBuffer && nextSlideBuffer && transitionBuffer) return true;
+  if (currentSlideBuffer && nextSlideBuffer) return true;
   const size_t bytes = (size_t)SCREEN_WIDTH * PHOTO_AREA_HEIGHT * sizeof(uint16_t);
   currentSlideBuffer = (uint16_t *)ps_malloc(bytes);
   nextSlideBuffer = (uint16_t *)ps_malloc(bytes);
@@ -1857,7 +1857,7 @@ void showPhoto(int index, bool showLoader = false) {
   if (index < 0 || index >= slideCount) return;
 
   if (!allocateSlideBuffers()) {
-    Serial.println("Transition buffers unavailable; using direct rendering.");
+    Serial.println("Slideshow buffers unavailable; using direct rendering.");
     currentPhoto = index;
     photoNumber = currentPhoto + 1;
     lcd.fillScreen(black);
