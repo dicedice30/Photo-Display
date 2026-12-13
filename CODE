@@ -888,9 +888,8 @@ void buildSlideSequence() {
 
 // Decode, apply EXIF orientation, and scale to fill the largest aspect-correct
 // rectangle inside the photo region. The remaining space stays black.
-bool drawPhotoInRegion(int photoIndex, int regionX, int regionWidth) {
-  if (photoIndex < 0 || photoIndex >= photoCount) return false;
-  File file = SD.open(photoFiles[photoIndex].c_str(), FILE_READ);
+bool drawJpegPathInRegion(const String &photoPath, int regionX, int regionWidth) {
+  File file = SD.open(photoPath.c_str(), FILE_READ);
   if (!file) { Serial.println("Could not open JPEG file."); return false; }
   if (!jpeg.open(file, drawJPEG)) {
     Serial.println("JPEGDEC could not open image.");
@@ -975,6 +974,57 @@ bool drawPhotoInRegion(int photoIndex, int regionX, int regionWidth) {
   free(renderBuffer);
   renderBuffer = nullptr;
   return success;
+}
+
+bool drawPhotoInRegion(int photoIndex, int regionX, int regionWidth) {
+  if (photoIndex < 0 || photoIndex >= photoCount) return false;
+  return drawJpegPathInRegion(photoFiles[photoIndex], regionX, regionWidth);
+}
+
+// Play the permanent Christmas greeting from /startup on the SD card.
+// Nine pre-rendered JPEG frames loop for approximately 6.75 seconds.
+bool playStartupAnimation() {
+  if (!sdCardReady || !allocateSlideBuffers()) {
+    Serial.println("Startup animation skipped: SD card or frame buffers unavailable.");
+    return false;
+  }
+
+  const int frameCount = 9;
+  const unsigned long frameDelayMs = 250;
+  const unsigned long startupDurationMs = 6750;
+  const size_t frameBytes = (size_t)SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(uint16_t);
+  unsigned long startedAt = millis();
+  int frameIndex = 0;
+
+  if (!SD.exists("/startup/startup_frame_00.jpg")) {
+    Serial.println("Startup animation not found at /startup/startup_frame_00.jpg.");
+    return false;
+  }
+
+  Serial.println("Playing Christmas startup animation...");
+  while (millis() - startedAt < startupDurationMs) {
+    String path = "/startup/startup_frame_";
+    if (frameIndex < 10) path += "0";
+    path += String(frameIndex);
+    path += ".jpg";
+
+    memset(nextSlideBuffer, 0, frameBytes);
+    if (!drawJpegPathInRegion(path, 0, SCREEN_WIDTH)) {
+      Serial.println("Startup frame could not be decoded: " + path);
+      return false;
+    }
+
+    {
+      DisplayFrameScope displayFrame;
+      lcd.pushImage(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, nextSlideBuffer);
+    }
+
+    frameIndex = (frameIndex + 1) % frameCount;
+    delay(frameDelayMs);
+  }
+
+  Serial.println("Christmas startup animation complete.");
+  return true;
 }
 
 // ==================================================
@@ -1487,47 +1537,48 @@ void setup() {
   green = lcd.color565(0, 130, 70);
   blue = lcd.color565(30, 90, 180);
 
-  // Draw initial interface
-  drawInterface();
-
-  // Connect to Wi-Fi
+  // Connect to Wi-Fi and prepare the website before the startup greeting.
   connectWiFi();
-if (wifiConnected && sdCardReady) {
-  server.on("/", HTTP_GET, handleRoot);
 
-  server.on("/upload", HTTP_POST,
-    []() {
-      server.send(200, "text/plain", "Upload received");
-    },
-    handleFileUpload
-  );
-  server.begin();
+  if (sdCardReady) {
+    scanPhotos();
+  }
 
-  scanPhotos();
+  if (wifiConnected && sdCardReady) {
+    server.on("/", HTTP_GET, handleRoot);
+    server.on("/upload", HTTP_POST,
+      []() {
+        server.send(200, "text/plain", "Upload received");
+      },
+      handleFileUpload
+    );
+    server.begin();
+    webServerStarted = true;
 
+    Serial.println("==============================");
+    Serial.println("PHOTO FRAME WEBSITE READY");
+    Serial.print("Open: http://");
+    Serial.println(WiFi.localIP());
+    Serial.println("==============================");
+  } else {
+    Serial.println("Web server not started. Check Wi-Fi and SD card.");
+  }
+
+  // Always show the Christmas greeting at power-on when its SD assets exist.
+  playStartupAnimation();
+
+  // Start the slideshow after the greeting, or show the empty-state message.
   if (slideCount > 0) {
-  showPhoto(0);
-} else {
-  DisplayFrameScope displayFrame;
-  lcd.fillScreen(black);
-  lcd.setTextColor(white);
-  lcd.setTextSize(3);
-  lcd.drawString("UPLOAD PHOTOS TO BEGIN", 130, 220);
-}
+    showPhoto(0);
+  } else {
+    DisplayFrameScope displayFrame;
+    lcd.fillScreen(black);
+    lcd.setTextColor(white);
+    lcd.setTextSize(3);
+    lcd.drawString("UPLOAD PHOTOS TO BEGIN", 130, 220);
+  }
 
-lastSlideChange = millis();
-  webServerStarted = true;
-
-  Serial.println("==============================");
-  Serial.println("PHOTO FRAME WEBSITE READY");
-  Serial.print("Open: http://");
-  Serial.println(WiFi.localIP());
-  Serial.println("==============================");
-}
-else {
-  Serial.println("Web server not started.");
-  Serial.println("Check WiFi and SD card.");
-}
+  lastSlideChange = millis();
   Serial.println("Photo frame test ready");
 }
 
