@@ -7,6 +7,7 @@
 #include <SD.h>
 #include <WiFi.h>
 #include <Preferences.h>
+#include <qrcode.h>
 
 #include <PCA9557.h>
 #include <LovyanGFX.hpp>
@@ -281,7 +282,7 @@ unsigned long lastSlideChange = 0;
 
 bool photoListNeedsRefresh = false;
 
-enum FrameScreen { SCREEN_SLIDESHOW, SCREEN_MENU, SCREEN_PHOTOS, SCREEN_PHOTO_PREVIEW, SCREEN_DELETE_CONFIRM, SCREEN_SETTINGS, SCREEN_WIFI_KEYBOARD };
+enum FrameScreen { SCREEN_SLIDESHOW, SCREEN_MENU, SCREEN_PHOTOS, SCREEN_PHOTO_PREVIEW, SCREEN_DELETE_CONFIRM, SCREEN_SETTINGS, SCREEN_WIFI_KEYBOARD, SCREEN_WIFI_QR };
 FrameScreen frameScreen = SCREEN_SLIDESHOW;
 unsigned long uiOpenedAt = 0;
 unsigned long screenOpenedAt = 0;
@@ -448,6 +449,7 @@ void drawGalleryPreview(int photoIndex);
 void drawBrightnessSettings();
 void drawWifiSettings();
 void drawWifiKeyboard();
+void drawWifiQRCode();
 void returnToSlideshow();
 void deleteSelectedPhoto();
 void applyBrightness(int value);
@@ -552,15 +554,25 @@ void handleTouch(int x, int y) {
         wifiKeyboardUppercase=true;
         drawWifiKeyboard();
       } else if(y>=350 && y<=425) {
+        if (wifiConnected && webServerStarted) {
+          frameScreen=SCREEN_WIFI_QR;
+          drawWifiQRCode();
+          return;
+        }
         framePreferences.putString("wifi_ssid",wifiSSID);
         framePreferences.putString("wifi_pass",wifiPassword);
         wifiStatusMessage="Connecting...";
         drawWifiSettings();
         connectWiFi();
         startWebServerIfReady();
-        frameScreen=SCREEN_WIFI_KEYBOARD;
-        wifiInputTarget=WIFI_INPUT_NONE;
-        drawWifiSettings();
+        if (wifiConnected && webServerStarted) {
+          frameScreen=SCREEN_WIFI_QR;
+          drawWifiQRCode();
+        } else {
+          frameScreen=SCREEN_WIFI_KEYBOARD;
+          wifiInputTarget=WIFI_INPUT_NONE;
+          drawWifiSettings();
+        }
       } else if(y>=430) { frameScreen=SCREEN_SETTINGS; drawBrightnessSettings(); }
       return;
     }
@@ -603,6 +615,16 @@ void handleTouch(int x, int y) {
         drawWifiSettings();
       }
     }
+  }
+}
+
+  if (frameScreen == SCREEN_WIFI_QR) {
+    if (y >= 375 && y <= 460) {
+      frameScreen=SCREEN_WIFI_KEYBOARD;
+      wifiInputTarget=WIFI_INPUT_NONE;
+      drawWifiSettings();
+    }
+    return;
   }
 }
 
@@ -1740,12 +1762,68 @@ void drawWifiSettings() {
   lcd.drawString("The router assigns the frame an IP address automatically.",95,330);
 
   lcd.fillRoundRect(250,365,300,58,10,green);
-  lcd.setTextSize(2); lcd.drawString("SAVE & CONNECT",292,383);
+  lcd.setTextSize(2); lcd.drawString(wifiConnected ? "SHOW WEBSITE QR" : "SAVE & CONNECT",285,383);
   lcd.setTextSize(1);
   lcd.setTextColor(wifiConnected?green:lcd.color565(240,190,100));
   String status=wifiStatusMessage;
   if(status.length()>78) status=status.substring(0,75)+"...";
   lcd.drawString(status,80,445);
+}
+
+void drawWifiQRCode() {
+  DisplayFrameScope displayFrame;
+  lcd.fillScreen(lcd.color565(18,22,27));
+  lcd.setTextColor(white);
+  lcd.setTextSize(3);
+  lcd.drawString("PHOTO FRAME WEBSITE",190,18);
+  lcd.setTextSize(1);
+  lcd.setTextColor(lcd.color565(190,200,205));
+  lcd.drawString("Scan this code with your phone camera",245,68);
+
+  if (!wifiConnected || !webServerStarted) {
+    lcd.setTextColor(lcd.color565(240,190,100));
+    lcd.setTextSize(2);
+    lcd.drawString("Website is not available.",245,210);
+    lcd.setTextSize(1);
+    lcd.drawString("Check Wi-Fi and SD card connection.",265,245);
+  } else {
+    String websiteUrl = "http://" + WiFi.localIP().toString() + "/";
+    QRCode qr;
+    // Version 3-L comfortably fits the frame's local IPv4 URL.
+    static uint8_t qrData[256];
+    qrcode_initText(&qr, qrData, 3, ECC_LOW, websiteUrl.c_str());
+
+    const int moduleScale = 7;
+    const int qrPixels = qr.size * moduleScale;
+    const int qrX = 72;
+    const int qrY = 125;
+    lcd.fillRect(qrX-10,qrY-10,qrPixels+20,qrPixels+20,white);
+    for (uint8_t y=0; y<qr.size; y++) {
+      for (uint8_t x=0; x<qr.size; x++) {
+        if (qrcode_getModule(&qr,x,y)) {
+          lcd.fillRect(qrX+x*moduleScale,qrY+y*moduleScale,
+                       moduleScale,moduleScale,black);
+        }
+      }
+    }
+
+    lcd.setTextColor(white);
+    lcd.setTextSize(2);
+    lcd.drawString("OPEN THIS ADDRESS",330,170);
+    lcd.setTextSize(2);
+    lcd.setTextColor(lcd.color565(130,210,160));
+    lcd.drawString(websiteUrl,330,215);
+    lcd.setTextSize(1);
+    lcd.setTextColor(lcd.color565(190,200,205));
+    lcd.drawString("Your phone must be connected to the same",330,270);
+    lcd.drawString("Wi-Fi network as the photo frame.",330,290);
+  }
+
+  lcd.fillRoundRect(300,390,200,58,10,blue);
+  lcd.drawRoundRect(300,390,200,58,10,white);
+  lcd.setTextColor(white);
+  lcd.setTextSize(2);
+  lcd.drawString("BACK",365,408);
 }
 
 void drawWifiKeyboard() {
