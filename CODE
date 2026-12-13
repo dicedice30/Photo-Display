@@ -1863,11 +1863,15 @@ void drawWifiQRCode() {
     static uint8_t qrData[256];
     qrcode_initText(&qr, qrData, 3, ECC_LOW, websiteUrl.c_str());
 
-    const int moduleScale = 7;
+    // Use a full four-module quiet zone so phone cameras can detect the
+    // finder patterns reliably, even when the display is viewed at an angle.
+    const int moduleScale = 8;
+    const int quietZone = 4 * moduleScale;
     const int qrPixels = qr.size * moduleScale;
-    const int qrX = 72;
+    const int qrX = 48;
     const int qrY = 125;
-    lcd.fillRect(qrX-10,qrY-10,qrPixels+20,qrPixels+20,white);
+    lcd.fillRect(qrX-quietZone,qrY-quietZone,
+                 qrPixels+2*quietZone,qrPixels+2*quietZone,white);
     for (uint8_t y=0; y<qr.size; y++) {
       for (uint8_t x=0; x<qr.size; x++) {
         if (qrcode_getModule(&qr,x,y)) {
