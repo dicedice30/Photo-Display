@@ -136,7 +136,7 @@ SemaphoreHandle_t displayFrameMutex = nullptr;
 
 void beginDisplayFrame() {
   if (!displayFrameBuffersReady) return;
-  if (displayFrameMutex) xSemaphoreTake(displayFrameMutex, portMAX_DELAY);
+  if (displayFrameMutex) xSemaphoreTakeRecursive(displayFrameMutex, portMAX_DELAY);
   if (displayFrameDepth++ == 0) {
     const size_t bytes = (size_t)SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(uint16_t);
     memcpy(displayFrameBuffers[displayBackIndex], displayFrameBuffers[displayFrontIndex], bytes);
@@ -156,7 +156,7 @@ void endDisplayFrame() {
     Serial.println("VSYNC framebuffer presentation timed out; retaining current frame.");
   }
   lcd._panel_instance.setDrawBuffer(displayFrameBuffers[displayBackIndex]);
-  if (displayFrameMutex) xSemaphoreGive(displayFrameMutex);
+  if (displayFrameMutex) xSemaphoreGiveRecursive(displayFrameMutex);
 }
 
 bool initializeDisplayFrameBuffers() {
@@ -2091,7 +2091,7 @@ void setup() {
   }
 
   if (!ledcAttach(TFT_BL, 5000, 8)) Serial.println("Backlight PWM attach failed.");
-  displayFrameMutex = xSemaphoreCreateMutex();
+  displayFrameMutex = xSemaphoreCreateRecursiveMutex();
   framePreferences.begin("photo-frame", false);
   backlightBrightness=framePreferences.getUChar("brightness",220);
   ledcWrite(TFT_BL,backlightBrightness);
