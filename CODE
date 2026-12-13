@@ -10,6 +10,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
+#include <esp_cache.h>
 #include "qrcode.h"
 
 #include <PCA9557.h>
@@ -216,6 +217,7 @@ int renderOrientation = 1;
 int renderTargetWidth = 0;
 int renderTargetHeight = 0;
 uint16_t *renderBuffer = nullptr;
+int renderBufferStride = 0;
 uint16_t *renderXMap = nullptr;
 uint16_t *renderYMap = nullptr;
 
@@ -347,8 +349,9 @@ static void drawPuppyTailPoseDirect(uint16_t *frame, uint8_t pose) {
   const int oy[15] = {-20,-17,-13,-9,-4,1,6,11,16,20,22,18,13,7,1};
   const int ox[15] = {17,20,23,25,26,26,25,24,22,20,18,17,17,17,17};
   const int tx = bx + ox[pose % 15], ty = by + oy[pose % 15];
+  const int tailX = PUPPY_X + 140;
   for (int y = PUPPY_Y + 30; y < PUPPY_Y + 88; ++y) {
-    uint16_t *row = frame + (size_t)y * SCREEN_WIDTH + PUPPY_X + 140;
+    uint16_t *row = frame + (size_t)y * SCREEN_WIDTH + tailX;
     for (int x = 0; x < 40; ++x) row[x] = forest;
   }
   puppyBufferLine(frame, bx, by, tx, ty, dark);
@@ -356,6 +359,14 @@ static void drawPuppyTailPoseDirect(uint16_t *frame, uint8_t pose) {
   for (int y = -3; y <= 3; ++y)
     for (int x = -3; x <= 3; ++x)
       if (x*x + y*y <= 9) puppyBufferPixel(frame, tx+x, ty+y, dark);
+
+  // RGB scanout reads PSRAM through DMA. Flush only the changed tail rows so
+  // the live panel sees the CPU's updates without presenting a new frame.
+  for (int y = PUPPY_Y + 30; y < PUPPY_Y + 88; ++y) {
+    void *row = frame + (size_t)y * SCREEN_WIDTH + tailX;
+    esp_cache_msync(row, 40 * sizeof(uint16_t),
+                    ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+  }
 }
 void puppyAnimationTask(void *parameter) {
   uint8_t pose = 0;
@@ -446,7 +457,7 @@ int drawJPEG(JPEGDRAW *pDraw) {
         ty = (int)((int64_t)dy * renderTargetHeight / oh);
       }
       if (tx >= 0 && tx < renderTargetWidth && ty >= 0 && ty < renderTargetHeight)
-        renderBuffer[ty * renderTargetWidth + tx] = pDraw->pPixels[sy * pDraw->iWidth + sx];
+        renderBuffer[ty * renderBufferStride + tx] = pDraw->pPixels[sy * pDraw->iWidth + sx];
     }
   }
   return 1;
@@ -1543,17 +1554,28 @@ bool drawJpegPathInRegion(const String &photoPath, int regionX, int regionWidth)
 
   int decodedWidth = sourceWidth / divisor;
   int decodedHeight = sourceHeight / divisor;
-  size_t bufferBytes = (size_t)targetWidth * targetHeight * sizeof(uint16_t);
-  renderBuffer = (uint16_t *)ps_malloc(bufferBytes);
-  if (!renderBuffer) {
-    Serial.printf("Could not allocate %u bytes for photo buffer.\\n",
-                  (unsigned)bufferBytes);
-    jpeg.close(); file.close(); return false;
-  }
-  memset(renderBuffer, 0, bufferBytes);
-
+  const size_t bufferBytes = (size_t)targetWidth * targetHeight * sizeof(uint16_t);
   renderOriginX = regionX + (regionWidth - targetWidth) / 2;
   renderOriginY = (480 - targetHeight) / 2;
+
+  // Decode straight into the off-screen slide buffer whenever it exists.
+  // This removes a temporary full-size image allocation and a row-by-row copy.
+  bool renderBufferOwned = false;
+  if (nextSlideBuffer) {
+    renderBuffer = nextSlideBuffer +
+      (size_t)renderOriginY * SCREEN_WIDTH + renderOriginX;
+    renderBufferStride = SCREEN_WIDTH;
+  } else {
+    renderBuffer = (uint16_t *)ps_malloc(bufferBytes);
+    if (!renderBuffer) {
+      Serial.printf("Could not allocate %u bytes for photo buffer.\\n",
+                    (unsigned)bufferBytes);
+      jpeg.close(); file.close(); return false;
+    }
+    renderBufferOwned = true;
+    renderBufferStride = targetWidth;
+    memset(renderBuffer, 0, bufferBytes);
+  }
   decodedImageWidth = decodedWidth;
   decodedImageHeight = decodedHeight;
   renderOrientation = orientation;
@@ -1600,20 +1622,12 @@ bool drawJpegPathInRegion(const String &photoPath, int regionX, int regionWidth)
   if (renderXMap) { free(renderXMap); renderXMap = nullptr; }
   if (renderYMap) { free(renderYMap); renderYMap = nullptr; }
 
-  if (success && nextSlideBuffer) {
-    // Compose into the off-screen slide. Both portraits are ready before
-    // the display changes, eliminating the staggered left/right redraw.
-    for (int row = 0; row < targetHeight; row++) {
-      uint16_t *destination = nextSlideBuffer +
-        (renderOriginY + row) * SCREEN_WIDTH + renderOriginX;
-      const uint16_t *source = renderBuffer + row * targetWidth;
-      memcpy(destination, source, (size_t)targetWidth * sizeof(uint16_t));
-    }
-  } else if (success) {
+  if (success && !nextSlideBuffer) {
     lcd.pushImage(renderOriginX, renderOriginY, targetWidth, targetHeight, renderBuffer);
   }
-  free(renderBuffer);
+  if (renderBufferOwned) free(renderBuffer);
   renderBuffer = nullptr;
+  renderBufferStride = 0;
   return success;
 }
 
