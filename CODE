@@ -223,14 +223,12 @@ uint16_t *renderYMap = nullptr;
 size_t renderXMapCapacity = 0;
 size_t renderYMapCapacity = 0;
 
-// Full-slide PSRAM buffers keep the current image visible while the next
-// slide is decoded, then present the completed slide with a short crossfade.
+// Two full-slide PSRAM buffers keep the current image visible while the next
+// slide is decoded, then swap buffer roles after one completed VSYNC update.
 uint16_t *currentSlideBuffer = nullptr;
 uint16_t *nextSlideBuffer = nullptr;
 bool slideBufferReady = false;
 const int PHOTO_AREA_HEIGHT = 480;
-const int FADE_STEPS = 4;
-const int FADE_FRAME_DELAY_MS = 18;
 
 bool allocateSlideBuffers() {
   if (currentSlideBuffer && nextSlideBuffer) return true;
@@ -406,8 +404,8 @@ void beginPuppyLoader() {
     lcd.setTextDatum(TL_DATUM);
   }
 
-  // Animate independently while JPEGDEC fills the off-screen photo buffer.
-  // A mutex serializes framebuffer presentation to prevent competing swaps.
+  // The tail task updates only its small region of the visible framebuffer;
+  // it does not copy or present full frames while JPEGDEC is working.
   puppyAnimationRunning = true;
   // JPEGDEC runs synchronously in Arduino's loop task on core 1.
   // Run the wag animation on core 0 so decoding cannot starve its frame updates.
@@ -420,8 +418,11 @@ void beginPuppyLoader() {
 }
 
 void endPuppyLoader(bool restoreBackground) {
+  const uint32_t stopStarted = millis();
   puppyAnimationRunning = false;
   while (puppyAnimationTaskHandle != nullptr) delay(1);
+  Serial.printf("Boxer loader task stopped in %lu ms.\n",
+                (unsigned long)(millis() - stopStarted));
   if (restoreBackground && puppyLoaderBackgroundSaved && displayFrameBuffersReady) {
     DisplayFrameScope frame;
     lcd.pushImage(PUPPY_X, PUPPY_Y, PUPPY_W, PUPPY_H, puppyLoaderBackground);
