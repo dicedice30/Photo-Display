@@ -990,7 +990,7 @@ bool playStartupAnimation() {
   }
 
   const int frameCount = 9;
-  const unsigned long frameDelayMs = 250;
+  const unsigned long frameDelayMs = 150;
   const unsigned long startupDurationMs = 6750;
   const size_t frameBytes = (size_t)SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(uint16_t);
   unsigned long startedAt = millis();
