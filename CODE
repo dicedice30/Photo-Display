@@ -1713,7 +1713,7 @@ void returnToSlideshow() {
 void drawMainMenu() {
   DisplayFrameScope displayFrame;
   const uint16_t bg=lcd.color565(239,234,220), forest=lcd.color565(23,63,50);
-  const uint16_t ink=lcd.color565(34,48,41), muted=lcd.color565(112,124,116);
+  const uint16_t ink=lcd.color565(34,48,41), muted=lcd.color565(72,82,74);
   lcd.fillScreen(bg); lcd.fillRect(0,0,800,112,forest);
   lcd.setTextColor(lcd.color565(250,248,240)); lcd.setTextSize(3);
   lcd.drawString("YOUR PHOTO FRAME",48,25);
@@ -1726,7 +1726,7 @@ void drawMainMenu() {
   const char* marks[3]={">","P","S"};
   for(int i=0;i<3;i++){
     lcd.fillRoundRect(xs[i],190,210,150,16,lcd.color565(250,248,240));
-    lcd.drawRoundRect(xs[i],190,210,150,16,lcd.color565(205,211,198));
+    lcd.drawRoundRect(xs[i],190,210,150,16,lcd.color565(155,165,151));
     lcd.fillCircle(xs[i]+105,235,25,forest);
     lcd.setTextColor(lcd.color565(250,248,240)); lcd.setTextSize(3); lcd.drawString(marks[i],xs[i]+95,218);
     lcd.setTextColor(forest); lcd.setTextSize(2); lcd.drawString(titles[i],xs[i]+18,278);
@@ -1738,7 +1738,7 @@ void drawMainMenu() {
 
 void drawPhotoGallery() {
   DisplayFrameScope displayFrame;
-  const uint16_t bg=lcd.color565(239,234,220), forest=lcd.color565(23,63,50), ink=lcd.color565(34,48,41), muted=lcd.color565(112,124,116);
+  const uint16_t bg=lcd.color565(239,234,220), forest=lcd.color565(23,63,50), ink=lcd.color565(34,48,41), muted=lcd.color565(72,82,74);
   lcd.fillScreen(bg); lcd.fillRect(0,0,800,88,forest);
   lcd.setTextColor(lcd.color565(250,248,240)); lcd.setTextSize(3); lcd.drawString("PHOTO LIBRARY",260,22);
   lcd.fillRoundRect(25,20,135,48,10,lcd.color565(44,91,73)); lcd.setTextSize(1); lcd.drawString("<  BACK",65,38);
@@ -1749,7 +1749,7 @@ void drawPhotoGallery() {
   }
   for(int i=0;i<GALLERY_PAGE_SIZE;i++){
     int p=galleryPage*GALLERY_PAGE_SIZE+i; if(p>=photoCount) break; int y=94+i*48;
-    lcd.fillRoundRect(35,y,730,40,8,lcd.color565(250,248,240)); lcd.drawRoundRect(35,y,730,40,8,lcd.color565(205,211,198));
+    lcd.fillRoundRect(35,y,730,40,8,lcd.color565(250,248,240)); lcd.drawRoundRect(35,y,730,40,8,lcd.color565(155,165,151));
     lcd.setTextColor(ink); lcd.setTextSize(2); String label=String(p+1)+".  "+photoFiles[p];
     if(label.length()>52) label=label.substring(0,49)+"...";
     lcd.drawString(label,52,y+11); lcd.setTextColor(forest); lcd.setTextSize(1); lcd.drawString("VIEW  >",680,y+15);
@@ -1786,14 +1786,14 @@ void drawGalleryPreview(int photoIndex) {
 void drawBrightnessSettings() {
   DisplayFrameScope displayFrame;
   const uint16_t bg=lcd.color565(239,234,220), forest=lcd.color565(23,63,50);
-  const uint16_t ink=lcd.color565(34,48,41), muted=lcd.color565(112,124,116);
+  const uint16_t ink=lcd.color565(34,48,41), muted=lcd.color565(72,82,74);
   lcd.fillScreen(bg); lcd.fillRect(0,0,800,96,forest);
   lcd.setTextColor(lcd.color565(250,248,240)); lcd.setTextSize(3); lcd.drawString("DISPLAY SETTINGS",230,25);
   lcd.fillRoundRect(28,25,130,48,10,lcd.color565(44,91,73));
   lcd.setTextSize(1); lcd.drawString("<  BACK",65,43);
   lcd.setTextColor(ink); lcd.setTextSize(2); lcd.drawString("Screen brightness",80,135);
   lcd.setTextColor(muted); lcd.setTextSize(1); lcd.drawString("Touch anywhere along the bar to adjust the display.",80,172);
-  lcd.fillRoundRect(90,220,620,18,9,lcd.color565(205,211,198));
+  lcd.fillRoundRect(90,220,620,18,9,lcd.color565(155,165,151));
   int w=map(backlightBrightness,0,255,0,620);
   if(w>0) lcd.fillRoundRect(90,220,w,18,9,forest);
   lcd.fillCircle(90+w,229,17,lcd.color565(250,248,240)); lcd.drawCircle(90+w,229,17,forest);
@@ -1808,17 +1808,17 @@ void drawBrightnessSettings() {
 void drawWifiSettings() {
   DisplayFrameScope displayFrame;
   const uint16_t bg=lcd.color565(239,234,220), forest=lcd.color565(23,63,50);
-  const uint16_t ink=lcd.color565(34,48,41), muted=lcd.color565(112,124,116), card=lcd.color565(250,248,240);
+  const uint16_t ink=lcd.color565(34,48,41), muted=lcd.color565(72,82,74), card=lcd.color565(250,248,240);
   lcd.fillScreen(bg); lcd.fillRect(0,0,800,88,forest);
   lcd.setTextColor(lcd.color565(250,248,240)); lcd.setTextSize(3); lcd.drawString("WI-FI & WEBSITE",230,22);
   lcd.fillRoundRect(25,20,135,48,10,lcd.color565(44,91,73)); lcd.setTextSize(1); lcd.drawString("<  BACK",65,38);
   lcd.setTextColor(ink); lcd.setTextSize(1); lcd.drawString("NETWORK NAME",70,105);
-  lcd.fillRoundRect(65,125,670,58,10,card); lcd.drawRoundRect(65,125,670,58,10,lcd.color565(205,211,198));
+  lcd.fillRoundRect(65,125,670,58,10,card); lcd.drawRoundRect(65,125,670,58,10,lcd.color565(155,165,151));
   lcd.setTextSize(2); String ssidLabel=wifiSSID.length()?wifiSSID:"Tap to enter your Wi-Fi name";
   if(ssidLabel.length()>35) ssidLabel=ssidLabel.substring(0,32)+"...";
   lcd.setTextColor(wifiSSID.length()?ink:muted); lcd.drawString(ssidLabel,85,144);
   lcd.setTextSize(1); lcd.setTextColor(ink); lcd.drawString("PASSWORD",70,195);
-  lcd.fillRoundRect(65,215,670,58,10,card); lcd.drawRoundRect(65,215,670,58,10,lcd.color565(205,211,198));
+  lcd.fillRoundRect(65,215,670,58,10,card); lcd.drawRoundRect(65,215,670,58,10,lcd.color565(155,165,151));
   String masked=""; for(size_t i=0;i<wifiPassword.length();i++) masked+="*";
   lcd.setTextSize(2); lcd.setTextColor(wifiPassword.length()?ink:muted); lcd.drawString(wifiPassword.length()?masked:"Tap to enter your Wi-Fi password",85,234);
   lcd.setTextColor(muted); lcd.setTextSize(1); lcd.drawString("IP ADDRESS",70,290);
@@ -1836,7 +1836,7 @@ void drawWifiSettings() {
 
 void drawWifiQRCode() {
   DisplayFrameScope displayFrame;
-  const uint16_t bg=lcd.color565(239,234,220), forest=lcd.color565(23,63,50), ink=lcd.color565(34,48,41), muted=lcd.color565(112,124,116);
+  const uint16_t bg=lcd.color565(239,234,220), forest=lcd.color565(23,63,50), ink=lcd.color565(34,48,41), muted=lcd.color565(72,82,74);
   lcd.fillScreen(bg); lcd.fillRect(0,0,800,88,forest);
   lcd.setTextColor(lcd.color565(250,248,240)); lcd.setTextSize(3); lcd.drawString("OPEN YOUR PHOTO FRAME",170,22);
   lcd.fillRoundRect(25,20,135,48,10,lcd.color565(44,91,73)); lcd.setTextSize(1); lcd.drawString("<  BACK",65,38);
@@ -1878,7 +1878,7 @@ void drawWifiKeyboard() {
   for(int r=0;r<4;r++){
     int left=(800-rowN[r]*66)/2; const char* row=wifiKeyboardSymbols?rowsSymbols[r]:rowsLetters[r];
     for(int c=0;c<rowN[r];c++){
-      int x=left+c*66; lcd.fillRoundRect(x,rowY[r],60,48,8,card); lcd.drawRoundRect(x,rowY[r],60,48,8,lcd.color565(205,211,198));
+      int x=left+c*66; lcd.fillRoundRect(x,rowY[r],60,48,8,card); lcd.drawRoundRect(x,rowY[r],60,48,8,lcd.color565(155,165,151));
       lcd.setTextColor(ink); lcd.setTextSize(2); char key[2]={row[c],0};
       if(!wifiKeyboardUppercase && key[0]>='A' && key[0]<='Z') key[0]+=32;
       lcd.drawString(key,x+22,rowY[r]+14);
