@@ -1,4 +1,4 @@
-FQBN: esp32:esp32:esp32s3
+FQBN: esp32:esp32:esp32s3:UploadSpeed=115200,PSRAM=opi
 Using board 'esp32s3' from platform in folder: C:\Users\jakec\AppData\Local\Arduino15\packages\esp32\hardware\esp32\3.3.8
 Using core 'esp32' from platform in folder: C:\Users\jakec\AppData\Local\Arduino15\packages\esp32\hardware\esp32\3.3.8
 
@@ -87,7 +87,7 @@ Using cached library dependencies for file: C:\Users\jakec\AppData\Local\Arduino
 Using cached library dependencies for file: C:\Users\jakec\AppData\Local\Arduino15\packages\esp32\hardware\esp32\3.3.8\libraries\WiFi\src\WiFiSTA.cpp
 Using cached library dependencies for file: C:\Users\jakec\AppData\Local\Arduino15\packages\esp32\hardware\esp32\3.3.8\libraries\WiFi\src\WiFiScan.cpp
 Using cached library dependencies for file: C:\Users\jakec\AppData\Local\Arduino15\packages\esp32\hardware\esp32\3.3.8\libraries\Preferences\src\Preferences.cpp
-Using cached library dependencies for file: c:\Users\jakec\Widgets\libraries\PCA9557-arduino\src\PCA9557.cpp
+Using cached library dependencies for file: c:\Users\jakec\Widgets\libraries\PCA9557\src\PCA9557.cpp
 Using cached library dependencies for file: c:\Users\jakec\Widgets\libraries\LovyanGFX\src\lgfx\Fonts\IPA\lgfx_font_japan.c
 Using cached library dependencies for file: c:\Users\jakec\Widgets\libraries\LovyanGFX\src\lgfx\Fonts\efont\lgfx_efont_cn.c
 Using cached library dependencies for file: c:\Users\jakec\Widgets\libraries\LovyanGFX\src\lgfx\Fonts\efont\lgfx_efont_ja.c
@@ -198,61 +198,24 @@ Using cached library dependencies for file: C:\Users\jakec\AppData\Local\Arduino
 Generating function prototypes...
 Using cached sketch with function prototypes.
 Compiling sketch...
-"C:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\tools\\esp-x32\\2601/bin/xtensa-esp32s3-elf-g++" -MMD -c "@C:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\tools\\esp32s3-libs\\3.3.8/flags/cpp_flags" -w -Os -Werror=return-type -DF_CPU=240000000L -DARDUINO=10607 -DARDUINO_ESP32S3_DEV -DARDUINO_ARCH_ESP32 "-DARDUINO_BOARD=\"ESP32S3_DEV\"" "-DARDUINO_VARIANT=\"esp32s3\"" -DARDUINO_PARTITION_default "-DARDUINO_HOST_OS=\"windows\"" "-DARDUINO_FQBN=\"esp32:esp32:esp32s3:UploadSpeed=921600,USBMode=hwcdc,CDCOnBoot=default,MSCOnBoot=default,DFUOnBoot=default,UploadMode=default,CPUFreq=240,FlashMode=qio,FlashSize=4M,PartitionScheme=default,DebugLevel=none,PSRAM=disabled,LoopCore=1,EventsCore=1,EraseFlash=none,JTAGAdapter=default,ZigbeeMode=default\"" -DESP32=ESP32 -DCORE_DEBUG_LEVEL=0 -DARDUINO_RUNNING_CORE=1 -DARDUINO_EVENT_RUNNING_CORE=1 -DARDUINO_USB_MODE=1 -DARDUINO_USB_CDC_ON_BOOT=0 -DARDUINO_USB_MSC_ON_BOOT=0 -DARDUINO_USB_DFU_ON_BOOT=0 "@C:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\tools\\esp32s3-libs\\3.3.8/flags/defines" "-IC:\\Users\\jakec\\Widgets\\Crowpanel_photoframe_test\\Crowpanel_photoframe_test" -iprefix "C:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\tools\\esp32s3-libs\\3.3.8/include/" "@C:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\tools\\esp32s3-libs\\3.3.8/flags/includes" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\tools\\esp32s3-libs\\3.3.8/qio_qspi/include" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\cores\\esp32" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\variants\\esp32s3" "-Ic:\\Users\\jakec\\Widgets\\libraries\\JPEGDEC\\src" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\libraries\\WebServer\\src" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\libraries\\Network\\src" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\libraries\\Wire\\src" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\libraries\\SPI\\src" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\libraries\\SD\\src" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\libraries\\WiFi\\src" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\libraries\\Preferences\\src" "-Ic:\\Users\\jakec\\Widgets\\libraries\\PCA9557-arduino\\src" "-Ic:\\Users\\jakec\\Widgets\\libraries\\LovyanGFX\\src" "-Ic:\\Users\\jakec\\Widgets\\libraries\\TAMC_GT911" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\libraries\\FS\\src" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\libraries\\Hash\\src" "@C:\\Users\\jakec\\AppData\\Local\\arduino\\sketches\\BD3EE3EA4D714C4AC2BFF6AC4CC3FDE0/build_opt.h" "@C:\\Users\\jakec\\AppData\\Local\\arduino\\sketches\\BD3EE3EA4D714C4AC2BFF6AC4CC3FDE0/file_opts" "C:\\Users\\jakec\\AppData\\Local\\arduino\\sketches\\BD3EE3EA4D714C4AC2BFF6AC4CC3FDE0\\sketch\\Crowpanel_photoframe_test.ino.cpp" -o "C:\\Users\\jakec\\AppData\\Local\\arduino\\sketches\\BD3EE3EA4D714C4AC2BFF6AC4CC3FDE0\\sketch\\Crowpanel_photoframe_test.ino.cpp.o"
-C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino: In function 'void endDisplayFrame()':
-C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:135:25: error: 'class lgfx::v1::Bus_RGB' has no member named 'presentFrameBuffer'
-  135 |   if (lcd._bus_instance.presentFrameBuffer(completed, 100)) {
-      |                         ^~~~~~~~~~~~~~~~~~
-C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino: In function 'bool initializeDisplayFrameBuffers()':
-C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:146:46: error: 'class lgfx::v1::Bus_RGB' has no member named 'getFrameBuffer'; did you mean 'getDMABuffer'?
-  146 |   displayFrameBuffers[0] = lcd._bus_instance.getFrameBuffer(0);
-      |                                              ^~~~~~~~~~~~~~
-      |                                              getDMABuffer
-C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:147:46: error: 'class lgfx::v1::Bus_RGB' has no member named 'getFrameBuffer'; did you mean 'getDMABuffer'?
-  147 |   displayFrameBuffers[1] = lcd._bus_instance.getFrameBuffer(1);
-      |                                              ^~~~~~~~~~~~~~
-      |                                              getDMABuffer
-C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino: In function 'void setup()':
-C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:1416:7: error: 'class PCA9557' has no member named 'reset'
- 1416 |   Out.reset();
-      |       ^~~~~
-C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:1417:7: error: 'class PCA9557' has no member named 'setMode'
- 1417 |   Out.setMode(IO_OUTPUT);
-      |       ^~~~~~~
-C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:1417:15: error: 'IO_OUTPUT' was not declared in this scope; did you mean 'OUTPUT'?
- 1417 |   Out.setMode(IO_OUTPUT);
-      |               ^~~~~~~~~
-      |               OUTPUT
-C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:1419:7: error: 'class PCA9557' has no member named 'setState'
- 1419 |   Out.setState(IO0, IO_LOW);
-      |       ^~~~~~~~
-C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:1419:16: error: 'IO0' was not declared in this scope
- 1419 |   Out.setState(IO0, IO_LOW);
-      |                ^~~
-C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:1419:21: error: 'IO_LOW' was not declared in this scope; did you mean 'ONLOW'?
- 1419 |   Out.setState(IO0, IO_LOW);
-      |                     ^~~~~~
-      |                     ONLOW
-C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:1420:7: error: 'class PCA9557' has no member named 'setState'
- 1420 |   Out.setState(IO1, IO_LOW);
-      |       ^~~~~~~~
-C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:1420:16: error: 'IO1' was not declared in this scope
- 1420 |   Out.setState(IO1, IO_LOW);
-      |                ^~~
-C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:1424:7: error: 'class PCA9557' has no member named 'setState'
- 1424 |   Out.setState(IO0, IO_HIGH);
-      |       ^~~~~~~~
-C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:1424:21: error: 'IO_HIGH' was not declared in this scope; did you mean 'ONHIGH'?
- 1424 |   Out.setState(IO0, IO_HIGH);
-      |                     ^~~~~~~
-      |                     ONHIGH
-C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:1428:7: error: 'class PCA9557' has no member named 'setMode'
- 1428 |   Out.setMode(IO1, IO_INPUT);
-      |       ^~~~~~~
-C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:1428:20: error: 'IO_INPUT' was not declared in this scope; did you mean 'MAX_INPUT'?
- 1428 |   Out.setMode(IO1, IO_INPUT);
-      |                    ^~~~~~~~
-      |                    MAX_INPUT
+"C:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\tools\\esp-x32\\2601/bin/xtensa-esp32s3-elf-g++" -MMD -c "@C:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\tools\\esp32s3-libs\\3.3.8/flags/cpp_flags" -w -Os -Werror=return-type -DF_CPU=240000000L -DARDUINO=10607 -DARDUINO_ESP32S3_DEV -DARDUINO_ARCH_ESP32 "-DARDUINO_BOARD=\"ESP32S3_DEV\"" "-DARDUINO_VARIANT=\"esp32s3\"" -DARDUINO_PARTITION_default "-DARDUINO_HOST_OS=\"windows\"" "-DARDUINO_FQBN=\"esp32:esp32:esp32s3:UploadSpeed=115200,USBMode=hwcdc,CDCOnBoot=default,MSCOnBoot=default,DFUOnBoot=default,UploadMode=default,CPUFreq=240,FlashMode=qio,FlashSize=4M,PartitionScheme=default,DebugLevel=none,PSRAM=opi,LoopCore=1,EventsCore=1,EraseFlash=none,JTAGAdapter=default,ZigbeeMode=default\"" -DESP32=ESP32 -DCORE_DEBUG_LEVEL=0 -DARDUINO_RUNNING_CORE=1 -DARDUINO_EVENT_RUNNING_CORE=1 -DBOARD_HAS_PSRAM -DARDUINO_USB_MODE=1 -DARDUINO_USB_CDC_ON_BOOT=0 -DARDUINO_USB_MSC_ON_BOOT=0 -DARDUINO_USB_DFU_ON_BOOT=0 "@C:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\tools\\esp32s3-libs\\3.3.8/flags/defines" "-IC:\\Users\\jakec\\Widgets\\Crowpanel_photoframe_test\\Crowpanel_photoframe_test" -iprefix "C:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\tools\\esp32s3-libs\\3.3.8/include/" "@C:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\tools\\esp32s3-libs\\3.3.8/flags/includes" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\tools\\esp32s3-libs\\3.3.8/qio_opi/include" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\cores\\esp32" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\variants\\esp32s3" "-Ic:\\Users\\jakec\\Widgets\\libraries\\JPEGDEC\\src" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\libraries\\WebServer\\src" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\libraries\\Network\\src" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\libraries\\Wire\\src" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\libraries\\SPI\\src" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\libraries\\SD\\src" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\libraries\\WiFi\\src" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\libraries\\Preferences\\src" "-Ic:\\Users\\jakec\\Widgets\\libraries\\PCA9557\\src" "-Ic:\\Users\\jakec\\Widgets\\libraries\\LovyanGFX\\src" "-Ic:\\Users\\jakec\\Widgets\\libraries\\TAMC_GT911" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\libraries\\FS\\src" "-IC:\\Users\\jakec\\AppData\\Local\\Arduino15\\packages\\esp32\\hardware\\esp32\\3.3.8\\libraries\\Hash\\src" "@C:\\Users\\jakec\\AppData\\Local\\arduino\\sketches\\BD3EE3EA4D714C4AC2BFF6AC4CC3FDE0/build_opt.h" "@C:\\Users\\jakec\\AppData\\Local\\arduino\\sketches\\BD3EE3EA4D714C4AC2BFF6AC4CC3FDE0/file_opts" "C:\\Users\\jakec\\AppData\\Local\\arduino\\sketches\\BD3EE3EA4D714C4AC2BFF6AC4CC3FDE0\\sketch\\Crowpanel_photoframe_test.ino.cpp" -o "C:\\Users\\jakec\\AppData\\Local\\arduino\\sketches\\BD3EE3EA4D714C4AC2BFF6AC4CC3FDE0\\sketch\\Crowpanel_photoframe_test.ino.cpp.o"
+C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino: In function 'void drawWifiQRCode()':
+C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:1861:5: error: 'QRCode' was not declared in this scope
+ 1861 |     QRCode qr;
+      |     ^~~~~~
+C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:1864:22: error: 'qr' was not declared in this scope
+ 1864 |     qrcode_initText(&qr, qrData, 3, ECC_LOW, websiteUrl.c_str());
+      |                      ^~
+C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:1864:37: error: 'ECC_LOW' was not declared in this scope
+ 1864 |     qrcode_initText(&qr, qrData, 3, ECC_LOW, websiteUrl.c_str());
+      |                                     ^~~~~~~
+C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:1864:5: error: 'qrcode_initText' was not declared in this scope
+ 1864 |     qrcode_initText(&qr, qrData, 3, ECC_LOW, websiteUrl.c_str());
+      |     ^~~~~~~~~~~~~~~
+C:\Users\jakec\Widgets\Crowpanel_photoframe_test\Crowpanel_photoframe_test\Crowpanel_photoframe_test.ino:1873:13: error: 'qrcode_getModule' was not declared in this scope; did you mean 'esp_qrcode_get_module'?
+ 1873 |         if (qrcode_getModule(&qr,x,y)) {
+      |             ^~~~~~~~~~~~~~~~
+      |             esp_qrcode_get_module
 Multiple libraries were found for "SD.h"
   Used: C:\Users\jakec\AppData\Local\Arduino15\packages\esp32\hardware\esp32\3.3.8\libraries\SD
   Not used: C:\Users\jakec\AppData\Local\Arduino15\libraries\SD
@@ -264,11 +227,11 @@ Using library SPI at version 3.3.8 in folder: C:\Users\jakec\AppData\Local\Ardui
 Using library SD at version 3.3.8 in folder: C:\Users\jakec\AppData\Local\Arduino15\packages\esp32\hardware\esp32\3.3.8\libraries\SD 
 Using library WiFi at version 3.3.8 in folder: C:\Users\jakec\AppData\Local\Arduino15\packages\esp32\hardware\esp32\3.3.8\libraries\WiFi 
 Using library Preferences at version 3.3.8 in folder: C:\Users\jakec\AppData\Local\Arduino15\packages\esp32\hardware\esp32\3.3.8\libraries\Preferences 
-Using library PCA9557-arduino at version 1.0.0 in folder: C:\Users\jakec\Widgets\libraries\PCA9557-arduino 
+Using library PCA9557-arduino at version 1.0.0 in folder: C:\Users\jakec\Widgets\libraries\PCA9557 
 Using library LovyanGFX at version 1.2.21 in folder: C:\Users\jakec\Widgets\libraries\LovyanGFX 
 Using library TAMC_GT911 at version 1.0.2 in folder: C:\Users\jakec\Widgets\libraries\TAMC_GT911 
 Using library FS at version 3.3.8 in folder: C:\Users\jakec\AppData\Local\Arduino15\packages\esp32\hardware\esp32\3.3.8\libraries\FS 
 Using library Hash at version 3.3.8 in folder: C:\Users\jakec\AppData\Local\Arduino15\packages\esp32\hardware\esp32\3.3.8\libraries\Hash 
 exit status 1
 
-Compilation error: 'class lgfx::v1::Bus_RGB' has no member named 'presentFrameBuffer'
+Compilation error: 'QRCode' was not declared in this scope
