@@ -220,6 +220,8 @@ uint16_t *renderBuffer = nullptr;
 int renderBufferStride = 0;
 uint16_t *renderXMap = nullptr;
 uint16_t *renderYMap = nullptr;
+size_t renderXMapCapacity = 0;
+size_t renderYMapCapacity = 0;
 
 // Full-slide PSRAM buffers keep the current image visible while the next
 // slide is decoded, then present the completed slide with a short crossfade.
@@ -496,6 +498,7 @@ String photoMetaDateCache[MAX_PHOTOS];
 String photoMetaCoordinatesCache[MAX_PHOTOS];
 bool photoMetaHasDateCache[MAX_PHOTOS] = {};
 bool photoMetaHasGPSCache[MAX_PHOTOS] = {};
+bool photoIsPortraitCache[MAX_PHOTOS] = {};
 
 int photoCount = 0;
 int currentPhoto = 0; // Current slideshow-state index
@@ -1270,6 +1273,7 @@ bool readJpegDimensions(const char* path, int &width, int &height) {
 
 
 void buildSlideSequence();
+bool isPortraitPhoto(int photoIndex);
 void readPhotoMetadata(const char *path);
 
 // Find every JPEG inside /photos
@@ -1314,6 +1318,7 @@ void scanPhotos() {
   // Parse EXIF once per library scan. Slide transitions then use cached
   // metadata instead of reopening and parsing each JPEG on every display.
   for (int i = 0; i < photoCount; ++i) {
+    photoIsPortraitCache[i] = isPortraitPhoto(i);
     readPhotoMetadata(photoFiles[i].c_str());
     photoMetaDateCache[i] = photoMetaDateTime;
     photoMetaCoordinatesCache[i] = photoMetaCoordinates;
@@ -1466,7 +1471,7 @@ void buildSlideSequence() {
   slideCount = 0;
   int i = 0;
   while (i < photoCount && slideCount < MAX_SLIDES) {
-    if (!isPortraitPhoto(i)) {
+    if (!photoIsPortraitCache[i]) {
       slideLeft[slideCount] = i;
       slideRight[slideCount] = -1;
       slideIsLandscape[slideCount] = true;
@@ -1476,7 +1481,7 @@ void buildSlideSequence() {
     }
 
     int runStart = i;
-    while (i < photoCount && isPortraitPhoto(i)) i++;
+    while (i < photoCount && photoIsPortraitCache[i]) i++;
     int runLength = i - runStart;
 
     if (runLength == 1) {
@@ -1581,10 +1586,16 @@ bool drawJpegPathInRegion(const String &photoPath, int regionX, int regionWidth)
   renderOrientation = orientation;
   renderTargetWidth = targetWidth;
   renderTargetHeight = targetHeight;
-  if (renderXMap) { free(renderXMap); renderXMap = nullptr; }
-  if (renderYMap) { free(renderYMap); renderYMap = nullptr; }
-  renderXMap = (uint16_t *)ps_malloc((size_t)decodedWidth * sizeof(uint16_t));
-  renderYMap = (uint16_t *)ps_malloc((size_t)decodedHeight * sizeof(uint16_t));
+  if (renderXMapCapacity < (size_t)decodedWidth) {
+    if (renderXMap) free(renderXMap);
+    renderXMap = (uint16_t *)ps_malloc((size_t)decodedWidth * sizeof(uint16_t));
+    renderXMapCapacity = renderXMap ? (size_t)decodedWidth : 0;
+  }
+  if (renderYMapCapacity < (size_t)decodedHeight) {
+    if (renderYMap) free(renderYMap);
+    renderYMap = (uint16_t *)ps_malloc((size_t)decodedHeight * sizeof(uint16_t));
+    renderYMapCapacity = renderYMap ? (size_t)decodedHeight : 0;
+  }
   if (renderXMap && renderYMap) {
     if (!swapsAxes) {
       for (int x = 0; x < decodedWidth; ++x) {
@@ -1619,9 +1630,6 @@ bool drawJpegPathInRegion(const String &photoPath, int regionX, int regionWidth)
   Serial.printf("JPEG decode completed in %lu ms.\n", (unsigned long)(millis() - decodeStarted));
   jpeg.close();
   file.close();
-  if (renderXMap) { free(renderXMap); renderXMap = nullptr; }
-  if (renderYMap) { free(renderYMap); renderYMap = nullptr; }
-
   if (success && !nextSlideBuffer) {
     lcd.pushImage(renderOriginX, renderOriginY, targetWidth, targetHeight, renderBuffer);
   }
