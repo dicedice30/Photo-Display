@@ -301,6 +301,9 @@ const int GALLERY_PAGE_SIZE = 6;
 // WIFI CONNECTION
 // ==================================================
 
+void handleRoot();
+void handleFileUpload();
+
 void connectWiFi() {
   Serial.println();
   Serial.println("========== WIFI CONNECTION ==========");
@@ -310,7 +313,7 @@ void connectWiFi() {
   wifiConnected = false;
 
   WiFi.mode(WIFI_STA);
-  WiFi.disconnect(true, false);
+  WiFi.disconnect(false, false);
   delay(150);
   // ESP32 station mode uses DHCP by default. No static IP is configured.
   WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
@@ -522,7 +525,7 @@ void handleTouch(int x, int y) {
     else if(y>=185 && y<=290 && x>=70 && x<=730) {
       applyBrightness(map(constrain(x,90,710),90,710,10,255));
       drawBrightnessSettings();
-    } else if(y>=320 && y<=385) {
+    } else if(y>=420 && y<=480) {
       frameScreen=SCREEN_WIFI_KEYBOARD;
       wifiInputTarget=WIFI_INPUT_NONE;
       drawWifiSettings();
@@ -561,7 +564,7 @@ void handleTouch(int x, int y) {
     }
 
     const char* rowsLetters[4]={"1234567890","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"};
-    const char* rowsSymbols[4]={"!@#$%^&*()","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"};
+    const char* rowsSymbols[4]={"!@#$%^&*()","-_=+[]{}<>",";:'\\\",.?/`","\\\\|~^%&*"};
     const int rowY[4]={125,185,245,305};
     const int rowN[4]={10,10,9,7};
     for(int r=0;r<4;r++) {
@@ -570,7 +573,7 @@ void handleTouch(int x, int y) {
         int col=(x-left)/66;
         if(col>=0 && col<rowN[r]) {
           char c=(wifiKeyboardSymbols?rowsSymbols[r]:rowsLetters[r])[col];
-          if(!wifiKeyboardUppercase && c>='A' && c<='Z') c+=32;
+          if(!wifiKeyboardSymbols && !wifiKeyboardUppercase && c>='A' && c<='Z') c+=32;
           int maxLen=(wifiInputTarget==WIFI_INPUT_SSID)?32:63;
           if(wifiKeyboardText.length()<maxLen) wifiKeyboardText+=c;
           drawWifiKeyboard();
@@ -579,13 +582,16 @@ void handleTouch(int x, int y) {
       }
     }
     if(y>=370 && y<=435) {
-      if(x<170) {
+      if(x<135) {
+        wifiKeyboardUppercase=!wifiKeyboardUppercase;
+        drawWifiKeyboard();
+      } else if(x<265) {
         wifiKeyboardSymbols=!wifiKeyboardSymbols;
         drawWifiKeyboard();
-      } else if(x<390) {
+      } else if(x<430) {
         if(wifiKeyboardText.length()<((wifiInputTarget==WIFI_INPUT_SSID)?32:63)) wifiKeyboardText+=" ";
         drawWifiKeyboard();
-      } else if(x<570) {
+      } else if(x<565) {
         if(wifiKeyboardText.length()) wifiKeyboardText.remove(wifiKeyboardText.length()-1);
         drawWifiKeyboard();
       } else {
@@ -1725,7 +1731,7 @@ void drawWifiKeyboard() {
   lcd.setTextSize(2); lcd.drawString(shown,50,70);
 
   const char* rowsLetters[4]={"1234567890","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"};
-  const char* rowsSymbols[4]={"!@#$%^&*()","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"};
+  const char* rowsSymbols[4]={"!@#$%^&*()","-_=+[]{}<>",";:'\\\",.?/`","\\\\|~^%&*"};
   const int rowY[4]={125,185,245,305};
   const int rowN[4]={10,10,9,7};
   for(int r=0;r<4;r++) {
@@ -1737,18 +1743,20 @@ void drawWifiKeyboard() {
       lcd.setTextColor(white); lcd.setTextSize(2);
       char key[2]={row[c],0};
       if(!wifiKeyboardUppercase && key[0]>='A' && key[0]<='Z') key[0]+=32;
-      lcd.drawCentreString(key,x+30,rowY[r]+14,1);
+      lcd.drawString(key,x+22,rowY[r]+14);
     }
   }
-  lcd.fillRoundRect(20,375,145,58,8,blue);
-  lcd.fillRoundRect(180,375,200,58,8,lcd.color565(48,57,65));
-  lcd.fillRoundRect(395,375,155,58,8,lcd.color565(135,55,55));
-  lcd.fillRoundRect(565,375,215,58,8,green);
+  lcd.fillRoundRect(12,375,118,58,8,blue);
+  lcd.fillRoundRect(140,375,118,58,8,blue);
+  lcd.fillRoundRect(268,375,158,58,8,lcd.color565(48,57,65));
+  lcd.fillRoundRect(436,375,126,58,8,lcd.color565(135,55,55));
+  lcd.fillRoundRect(572,375,216,58,8,green);
   lcd.setTextSize(1); lcd.setTextColor(white);
-  lcd.drawCentreString(wifiKeyboardSymbols?"ABC":"123 / #",92,398,1);
-  lcd.drawCentreString("SPACE",280,398,1);
-  lcd.drawCentreString("DELETE",472,398,1);
-  lcd.drawCentreString("DONE",672,398,1);
+  lcd.drawString(wifiKeyboardUppercase?"SHIFT":"shift",48,398);
+  lcd.drawString(wifiKeyboardSymbols?"ABC":"123 / #",166,398);
+  lcd.drawString("SPACE",320,398);
+  lcd.drawString("DELETE",470,398);
+  lcd.drawString("DONE",660,398);
 }
 
 void deleteSelectedPhoto() {
