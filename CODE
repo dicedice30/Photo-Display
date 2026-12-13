@@ -16,7 +16,7 @@
 // ==================================================
 
 const char* WIFI_SSID = "KJ Boogies";
-const char* WIFI_PASSWORD = "Maggie2026";
+const char* WIFI_PASSWORD = "XXXXXXXXXXXX";
 
 bool wifiConnected = false;
 
