@@ -900,7 +900,7 @@ bool drawPhotoInRegion(int photoIndex, int regionX, int regionWidth) {
 
   // Keep the known-good RGB565 byte-order settings.
   jpeg.setPixelType(RGB565_LITTLE_ENDIAN);
-  lcd.setSwapBytes(true);
+  lcd.setSwapBytes(false);
 
   const int sourceWidth = jpeg.getWidth();
   const int sourceHeight = jpeg.getHeight();
