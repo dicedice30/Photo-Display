@@ -908,23 +908,9 @@ void showPhoto(int index) {
     if (!slideBufferReady) {
       lcd.pushImage(0, 0, SCREEN_WIDTH, PHOTO_AREA_HEIGHT, nextSlideBuffer);
     } else {
-      // Four quick RGB565 blend steps; each pass presents the entire slide.
-      for (int step = 1; step <= FADE_STEPS; step++) {
-        const int oldWeight = FADE_STEPS - step;
-        for (int p = 0; p < SCREEN_WIDTH * PHOTO_AREA_HEIGHT; p++) {
-          const uint16_t oldPixel = currentSlideBuffer[p];
-          const uint16_t newPixel = nextSlideBuffer[p];
-          const int r = (((oldPixel >> 11) & 0x1F) * oldWeight +
-                         ((newPixel >> 11) & 0x1F) * step) / FADE_STEPS;
-          const int g = (((oldPixel >> 5) & 0x3F) * oldWeight +
-                         ((newPixel >> 5) & 0x3F) * step) / FADE_STEPS;
-          const int b = ((oldPixel & 0x1F) * oldWeight +
-                         (newPixel & 0x1F) * step) / FADE_STEPS;
-          transitionBuffer[p] = (uint16_t)((r << 11) | (g << 5) | b);
-        }
-        lcd.pushImage(0, 0, SCREEN_WIDTH, PHOTO_AREA_HEIGHT, transitionBuffer);
-        if (step < FADE_STEPS) delay(FADE_FRAME_DELAY_MS);
-      }
+      // Present the fully decoded slide in one update to avoid visible
+      // tearing/twitching from multiple unsynchronized full-screen fade passes.
+      lcd.pushImage(0, 0, SCREEN_WIDTH, PHOTO_AREA_HEIGHT, nextSlideBuffer);
     }
     memcpy(currentSlideBuffer, nextSlideBuffer, frameBytes);
     slideBufferReady = true;
