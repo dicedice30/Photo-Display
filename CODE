@@ -637,8 +637,8 @@ void handleTouch(int x, int y) {
     if (y < 75 && x < 150) { frameScreen=SCREEN_MENU; drawMainMenu(); return; }
     if (y >= 405 && x < 260 && galleryPage > 0) { galleryPage--; drawPhotoGallery(); return; }
     if (y >= 405 && x > 540 && (galleryPage+1)*GALLERY_PAGE_SIZE < photoCount) { galleryPage++; drawPhotoGallery(); return; }
-    if (y >= 90 && y < 390) {
-      int row=(y-92)/48;
+    if (y >= 110 && y < 386) {
+      int row=(y-110)/46;
       int selected=galleryPage*GALLERY_PAGE_SIZE+row;
       if(row>=0 && row<GALLERY_PAGE_SIZE && selected<photoCount) {
         gallerySelectedPhoto=selected; frameScreen=SCREEN_PHOTO_PREVIEW; drawGalleryPreview(selected);
@@ -724,7 +724,7 @@ void handleTouch(int x, int y) {
     }
 
     const char* rowsLetters[4]={"1234567890","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"};
-    const char* rowsSymbols[4]={"!@#$%^&*()","-_=+[]{}<>",";:'\\\",.?/`","\\\\|~^%&*"};
+  const char* rowsSymbols[4]={"!@#$%^&*()","-_=+[]{}<>",";:'.,?/~+","\\|~^%&*"};
     const int rowY[4]={125,185,245,305};
     const int rowN[4]={10,10,9,7};
     for(int r=0;r<4;r++) {
@@ -2101,7 +2101,7 @@ void drawWifiKeyboard() {
   lcd.setTextColor(ink); setUIFont(2,true); lcd.drawString(shown,45,70);
   const char* rowsLetters[4]={"1234567890","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"};
   const char* rowsSymbols[4]={"!@#$%^&*()","-_=+[]{}<>",";:'\\",.?/`","\\\\|~^%&*"};
-  const int rowY[4]={120,180,240,300}; const int rowN[4]={10,10,9,7};
+  const int rowY[4]={125,185,245,305}; const int rowN[4]={10,10,9,7};
   for(int r=0;r<4;r++) {
     int left=(800-rowN[r]*66)/2; const char* row=wifiKeyboardSymbols?rowsSymbols[r]:rowsLetters[r];
     for(int c=0;c<rowN[r];c++) {
