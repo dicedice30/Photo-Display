@@ -459,13 +459,21 @@ void handleTouch(int x, int y) {
 
   if (frameScreen == SCREEN_SLIDESHOW) {
     if (y >= 415 && y <= 480 && x >= 75 && x <= 220) {
-      if (slideCount > 0) showPhoto(currentPhoto > 0 ? currentPhoto - 1 : slideCount - 1);
+      if (slideCount > 0) {
+        drawNavigationPressFeedback(true);
+        delay(90);
+        showPhoto(currentPhoto > 0 ? currentPhoto - 1 : slideCount - 1);
+      }
     } else if (y >= 415 && y <= 480 && x >= 325 && x <= 475) {
       slideshowPaused = !slideshowPaused;
       lastSlideChange = millis();
       drawPhotoControls();
     } else if (y >= 415 && y <= 480 && x >= 580 && x <= 725) {
-      if (slideCount > 0) showPhoto((currentPhoto + 1) % slideCount);
+      if (slideCount > 0) {
+        drawNavigationPressFeedback(false);
+        delay(90);
+        showPhoto((currentPhoto + 1) % slideCount);
+      }
     } else {
       frameScreen = SCREEN_MENU;
       uiOpenedAt = millis();
@@ -1067,6 +1075,27 @@ void scanPhotos() {
 // Draw the touchscreen controls over the photograph
 // Minimal, unboxed transport controls. Neutral dim-white strokes keep
 // the controls visually quiet over the photograph (approximately 80% transparent).
+void drawNavigationPressFeedback(bool previous) {
+  DisplayFrameScope displayFrame;
+  const uint16_t pressFill = lcd.color565(35, 125, 88);
+  const uint16_t pressEdge = lcd.color565(255, 255, 255);
+  const uint16_t arrowColor = lcd.color565(255, 255, 255);
+  const int buttonX = previous ? 88 : 612;
+
+  // Brief filled highlight makes the touch register visibly before the
+  // next photograph replaces the current one.
+  lcd.fillRoundRect(buttonX, 423, 100, 54, 12, pressFill);
+  lcd.drawRoundRect(buttonX, 423, 100, 54, 12, pressEdge);
+
+  if (previous) {
+    lcd.fillTriangle(151, 434, 151, 466, 124, 450, arrowColor);
+    lcd.fillRect(113, 436, 5, 28, arrowColor);
+  } else {
+    lcd.fillTriangle(649, 434, 649, 466, 676, 450, arrowColor);
+    lcd.fillRect(682, 436, 5, 28, arrowColor);
+  }
+}
+
 void drawPhotoControls() {
   DisplayFrameScope displayFrame;
 
