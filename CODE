@@ -145,6 +145,7 @@ void setUIFont(uint8_t size, bool bold = true) {
     default: lcd.setFont(&fonts::FreeSansBold18pt7b); break;
   }
   lcd.setTextSize(1);
+  lcd.setTextDatum(TL_DATUM); // Reset datum after centered loader text.
 }
 
 uint8_t *displayFrameBuffers[2] = { nullptr, nullptr };
@@ -210,6 +211,8 @@ int renderOrientation = 1;
 int renderTargetWidth = 0;
 int renderTargetHeight = 0;
 uint16_t *renderBuffer = nullptr;
+uint16_t *renderXMap = nullptr;
+uint16_t *renderYMap = nullptr;
 
 // Full-slide PSRAM buffers keep the current image visible while the next
 // slide is decoded, then present the completed slide with a short crossfade.
@@ -375,36 +378,32 @@ void endPuppyLoader(bool restoreBackground) {
 }
 
 int drawJPEG(JPEGDRAW *pDraw) {
-  if (!renderBuffer || renderTargetWidth <= 0 || renderTargetHeight <= 0) return 0;
-
-  for (int sy = 0; sy < pDraw->iHeight; sy++) {
-    for (int sx = 0; sx < pDraw->iWidth; sx++) {
-      int sourceX = pDraw->x - renderOriginX + sx;
-      int sourceY = pDraw->y - renderOriginY + sy;
-      int dx = sourceX;
-      int dy = sourceY;
-
-      switch (renderOrientation) {
-        case 2: dx = decodedImageWidth - 1 - sourceX; dy = sourceY; break;
-        case 3: dx = decodedImageWidth - 1 - sourceX; dy = decodedImageHeight - 1 - sourceY; break;
-        case 4: dx = sourceX; dy = decodedImageHeight - 1 - sourceY; break;
-        case 5: dx = sourceY; dy = sourceX; break;
-        case 6: dx = decodedImageHeight - 1 - sourceY; dy = sourceX; break;
-        case 7: dx = decodedImageHeight - 1 - sourceY; dy = decodedImageWidth - 1 - sourceX; break;
-        case 8: dx = sourceY; dy = decodedImageWidth - 1 - sourceX; break;
+  if (!renderBuffer || !renderXMap || !renderYMap ||
+      renderTargetWidth <= 0 || renderTargetHeight <= 0) return 0;
+  const bool swapsAxes = renderOrientation >= 5 && renderOrientation <= 8;
+  const int orientedWidth = swapsAxes ? decodedImageHeight : decodedImageWidth;
+  const int orientedHeight = swapsAxes ? decodedImageWidth : decodedImageHeight;
+  for (int sy=0; sy<pDraw->iHeight; ++sy) {
+    const int sourceY=pDraw->y-renderOriginY+sy;
+    if(sourceY<0 || sourceY>=decodedImageHeight) continue;
+    for(int sx=0; sx<pDraw->iWidth; ++sx) {
+      const int sourceX=pDraw->x-renderOriginX+sx;
+      if(sourceX<0 || sourceX>=decodedImageWidth) continue;
+      int mapX, mapY;
+      switch(renderOrientation) {
+        case 2: mapX=orientedWidth-1-sourceX; mapY=sourceY; break;
+        case 3: mapX=orientedWidth-1-sourceX; mapY=orientedHeight-1-sourceY; break;
+        case 4: mapX=sourceX; mapY=orientedHeight-1-sourceY; break;
+        case 5: mapX=sourceY; mapY=sourceX; break;
+        case 6: mapX=orientedWidth-1-sourceY; mapY=sourceX; break;
+        case 7: mapX=orientedWidth-1-sourceY; mapY=orientedHeight-1-sourceX; break;
+        case 8: mapX=sourceY; mapY=orientedHeight-1-sourceX; break;
+        default: mapX=sourceX; mapY=sourceY; break;
       }
-
-      int orientedWidth = (renderOrientation >= 5 && renderOrientation <= 8)
-                            ? decodedImageHeight : decodedImageWidth;
-      int orientedHeight = (renderOrientation >= 5 && renderOrientation <= 8)
-                             ? decodedImageWidth : decodedImageHeight;
-      int targetX = (int)((int64_t)dx * renderTargetWidth / orientedWidth);
-      int targetY = (int)((int64_t)dy * renderTargetHeight / orientedHeight);
-      if (targetX >= 0 && targetX < renderTargetWidth &&
-          targetY >= 0 && targetY < renderTargetHeight) {
-        renderBuffer[targetY * renderTargetWidth + targetX] =
-          pDraw->pPixels[sy * pDraw->iWidth + sx];
-      }
+      const int targetX=renderXMap[mapX];
+      const int targetY=renderYMap[mapY];
+      if(targetX<renderTargetWidth && targetY<renderTargetHeight)
+        renderBuffer[targetY*renderTargetWidth+targetX]=pDraw->pPixels[sy*pDraw->iWidth+sx];
     }
   }
   return 1;
@@ -1478,12 +1477,23 @@ bool drawJpegPathInRegion(const String &photoPath, int regionX, int regionWidth)
   int decodedHeight = sourceHeight / divisor;
   size_t bufferBytes = (size_t)targetWidth * targetHeight * sizeof(uint16_t);
   renderBuffer = (uint16_t *)ps_malloc(bufferBytes);
-  if (!renderBuffer) {
-    Serial.printf("Could not allocate %u bytes for photo buffer.\n",
-                  (unsigned)bufferBytes);
+  const int mapWidth = swapsAxes ? decodedHeight : decodedWidth;
+  const int mapHeight = swapsAxes ? decodedWidth : decodedHeight;
+  renderXMap = (uint16_t *)ps_malloc((size_t)mapWidth * sizeof(uint16_t));
+  renderYMap = (uint16_t *)ps_malloc((size_t)mapHeight * sizeof(uint16_t));
+  if (!renderBuffer || !renderXMap || !renderYMap) {
+    Serial.println("Could not allocate JPEG render buffers.");
+    if(renderBuffer) free(renderBuffer);
+    if(renderXMap) free(renderXMap);
+    if(renderYMap) free(renderYMap);
+    renderBuffer=nullptr;
+    renderXMap=renderYMap=nullptr;
     jpeg.close(); file.close(); return false;
   }
-  memset(renderBuffer, 0, bufferBytes);
+  for(int x=0;x<mapWidth;++x)
+    renderXMap[x]=(uint16_t)((uint32_t)x*targetWidth/mapWidth);
+  for(int y=0;y<mapHeight;++y)
+    renderYMap[y]=(uint16_t)((uint32_t)y*targetHeight/mapHeight);
 
   renderOriginX = regionX + (regionWidth - targetWidth) / 2;
   renderOriginY = (480 - targetHeight) / 2;
@@ -1492,6 +1502,11 @@ bool drawJpegPathInRegion(const String &photoPath, int regionX, int regionWidth)
   renderOrientation = orientation;
   renderTargetWidth = targetWidth;
   renderTargetHeight = targetHeight;
+
+  const int decodedOrientedWidth = swapsAxes ? decodedHeight : decodedWidth;
+  const int decodedOrientedHeight = swapsAxes ? decodedWidth : decodedHeight;
+  if(decodedOrientedWidth<targetWidth || decodedOrientedHeight<targetHeight)
+    memset(renderBuffer,0,bufferBytes);
 
   Serial.printf("JPEG: source %d x %d, EXIF %d; output %d x %d at %d,%d (decode 1/%d)\n",
                 sourceWidth, sourceHeight, orientation,
@@ -1514,7 +1529,10 @@ bool drawJpegPathInRegion(const String &photoPath, int regionX, int regionWidth)
     lcd.pushImage(renderOriginX, renderOriginY, targetWidth, targetHeight, renderBuffer);
   }
   free(renderBuffer);
-  renderBuffer = nullptr;
+  free(renderXMap);
+  free(renderYMap);
+  renderBuffer=nullptr;
+  renderXMap=renderYMap=nullptr;
   return success;
 }
 
