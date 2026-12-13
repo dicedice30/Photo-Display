@@ -858,6 +858,212 @@ bool drawPhotoInRegion(int photoIndex, int regionX, int regionWidth) {
   return success;
 }
 
+// ==================================================
+// EXIF DATE/TIME AND GPS METADATA
+// ==================================================
+
+struct PhotoMetadata {
+  String dateTime;
+  String coordinates;
+  bool hasDate;
+  bool hasGPS;
+};
+
+uint16_t exifU16(File &file, uint32_t offset, bool littleEndian) {
+  if (!file.seek(offset)) return 0;
+  int a = file.read(), b = file.read();
+  if (a < 0 || b < 0) return 0;
+  return littleEndian ? (uint16_t)(a | (b << 8))
+                      : (uint16_t)((a << 8) | b);
+}
+
+uint32_t exifU32(File &file, uint32_t offset, bool littleEndian) {
+  if (!file.seek(offset)) return 0;
+  uint32_t a = file.read(), b = file.read(), c = file.read(), d = file.read();
+  if (a > 255 || b > 255 || c > 255 || d > 255) return 0;
+  return littleEndian ? (a | (b << 8) | (c << 16) | (d << 24))
+                      : ((a << 24) | (b << 16) | (c << 8) | d);
+}
+
+String exifAscii(File &file, uint32_t offset, uint32_t length) {
+  String value;
+  if (length > 40 || !file.seek(offset)) return value;
+  for (uint32_t i = 0; i < length; i++) {
+    int c = file.read();
+    if (c <= 0) break;
+    value += (char)c;
+  }
+  value.trim();
+  return value;
+}
+
+bool exifEntry(File &file, uint32_t ifd, uint16_t count,
+               uint16_t wantedTag, bool littleEndian,
+               uint16_t &type, uint32_t &valueCount, uint32_t &value) {
+  for (uint16_t i = 0; i < count; i++) {
+    uint32_t entry = ifd + 2 + (uint32_t)i * 12;
+    if (exifU16(file, entry, littleEndian) == wantedTag) {
+      type = exifU16(file, entry + 2, littleEndian);
+      valueCount = exifU32(file, entry + 4, littleEndian);
+      value = exifU32(file, entry + 8, littleEndian);
+      return true;
+    }
+  }
+  return false;
+}
+
+double exifGpsValue(File &file, uint32_t gpsIfd, uint16_t count,
+                    uint16_t tag, bool littleEndian) {
+  uint16_t type; uint32_t n, offset;
+  if (!exifEntry(file, gpsIfd, count, tag, littleEndian, type, n, offset) ||
+      type != 5 || n < 3) return -1.0;
+  double result = 0.0;
+  double divisor = 1.0;
+  for (int i = 0; i < 3; i++) {
+    uint32_t numerator = exifU32(file, offset + i * 8, littleEndian);
+    uint32_t denominator = exifU32(file, offset + i * 8 + 4, littleEndian);
+    if (!denominator) return -1.0;
+    result += ((double)numerator / denominator) / divisor;
+    divisor *= 60.0;
+  }
+  return result;
+}
+
+PhotoMetadata readPhotoMetadata(const char *path) {
+  PhotoMetadata meta;
+  meta.hasDate = false;
+  meta.hasGPS = false;
+  File file = SD.open(path, FILE_READ);
+  if (!file) return meta;
+
+  if (file.read() != 0xFF || file.read() != 0xD8) {
+    file.close();
+    return meta;
+  }
+
+  uint32_t tiffBase = 0;
+  while (file.available()) {
+    if (file.read() != 0xFF) continue;
+    int marker;
+    do { marker = file.read(); } while (marker == 0xFF && file.available());
+    if (marker < 0 || marker == 0xDA || marker == 0xD9) break;
+    if (marker == 0xD8 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
+    int hi = file.read(), lo = file.read();
+    if (hi < 0 || lo < 0) break;
+    uint16_t segmentLength = (hi << 8) | lo;
+    uint32_t segmentStart = file.position();
+    if (marker == 0xE1 && segmentLength >= 14) {
+      char signature[6] = {0};
+      file.read((uint8_t *)signature, 6);
+      if (memcmp(signature, "Exif", 4) == 0) {
+        tiffBase = segmentStart + 6;
+        break;
+      }
+    }
+    file.seek(segmentStart + segmentLength - 2);
+  }
+
+  if (!tiffBase) {
+    file.close();
+    return meta;
+  }
+
+  bool little = exifU16(file, tiffBase, true) == 0x4949;
+  if (!little && exifU16(file, tiffBase, false) != 0x4D4D) {
+    file.close();
+    return meta;
+  }
+  if (exifU16(file, tiffBase + 2, little) != 42) {
+    file.close();
+    return meta;
+  }
+
+  uint32_t ifd0 = tiffBase + exifU32(file, tiffBase + 4, little);
+  uint16_t count0 = exifU16(file, ifd0, little);
+  uint16_t type; uint32_t n, value;
+
+  // Prefer DateTimeOriginal from the EXIF sub-IFD.
+  uint32_t exifIfd = 0;
+  if (exifEntry(file, ifd0, count0, 0x8769, little, type, n, value))
+    exifIfd = tiffBase + value;
+
+  if (exifIfd) {
+    uint16_t exifCount = exifU16(file, exifIfd, little);
+    if (exifEntry(file, exifIfd, exifCount, 0x9003, little, type, n, value) &&
+        type == 2 && n >= 19) {
+      meta.dateTime = exifAscii(file, n <= 4 ? exifIfd + 8 : tiffBase + value, n);
+      meta.hasDate = meta.dateTime.length() >= 19;
+    }
+  }
+
+  // Fall back to the general TIFF DateTime tag.
+  if (!meta.hasDate &&
+      exifEntry(file, ifd0, count0, 0x0132, little, type, n, value) &&
+      type == 2 && n >= 19) {
+    meta.dateTime = exifAscii(file, n <= 4 ? ifd0 + 8 : tiffBase + value, n);
+    meta.hasDate = meta.dateTime.length() >= 19;
+  }
+
+  // GPS IFD: latitude/longitude in degrees, minutes, seconds.
+  uint32_t gpsIfd = 0;
+  if (exifEntry(file, ifd0, count0, 0x8825, little, type, n, value))
+    gpsIfd = tiffBase + value;
+
+  if (gpsIfd) {
+    uint16_t gpsCount = exifU16(file, gpsIfd, little);
+    String latRef, lonRef;
+    if (exifEntry(file, gpsIfd, gpsCount, 1, little, type, n, value) && type == 2)
+      latRef = exifAscii(file, n <= 4 ? gpsIfd + 8 : tiffBase + value, n);
+    if (exifEntry(file, gpsIfd, gpsCount, 3, little, type, n, value) && type == 2)
+      lonRef = exifAscii(file, n <= 4 ? gpsIfd + 8 : tiffBase + value, n);
+
+    double lat = exifGpsValue(file, gpsIfd, gpsCount, 2, little);
+    double lon = exifGpsValue(file, gpsIfd, gpsCount, 4, little);
+    if (lat >= 0 && lon >= 0 && latRef.length() && lonRef.length()) {
+      if (latRef == "S") lat = -lat;
+      if (lonRef == "W") lon = -lon;
+      char coords[48];
+      snprintf(coords, sizeof(coords), "%.5f%c, %.5f%c",
+               fabs(lat), lat < 0 ? 'S' : 'N',
+               fabs(lon), lon < 0 ? 'W' : 'E');
+      meta.coordinates = coords;
+      meta.hasGPS = true;
+    }
+  }
+
+  file.close();
+  return meta;
+}
+
+void drawPhotoMetadata(int photoIndex, int regionX, int regionWidth) {
+  if (photoIndex < 0 || photoIndex >= photoCount) return;
+  PhotoMetadata meta = readPhotoMetadata(photoFiles[photoIndex].c_str());
+  if (!meta.hasDate && !meta.hasGPS) return;
+
+  String line;
+  if (meta.hasDate) {
+    // EXIF format: YYYY:MM:DD HH:MM:SS
+    line = meta.dateTime.substring(0, 4) + "-" +
+           meta.dateTime.substring(5, 7) + "-" +
+           meta.dateTime.substring(8, 10) + "  " +
+           meta.dateTime.substring(11, 16);
+  }
+  if (meta.hasGPS) {
+    if (line.length()) line += "  |  ";
+    line += meta.coordinates;
+  }
+
+  lcd.setTextSize(1);
+  lcd.setTextDatum(BL_TEXT);
+  int x = regionX + 12;
+  int y = 462;
+  lcd.setTextColor(TFT_BLACK);
+  lcd.drawString(line, x + 1, y + 1);
+  lcd.setTextColor(TFT_WHITE);
+  lcd.drawString(line, x, y);
+  lcd.setTextDatum(TL_DATUM);
+}
+
 // Display the selected slideshow state.
 void showPhoto(int index) {
   if (slideCount == 0) {
@@ -883,6 +1089,14 @@ void showPhoto(int index) {
                                         SCREEN_WIDTH / 2) && directSuccess;
     } else {
       directSuccess = drawPhotoInRegion(slideLeft[index], 0, SCREEN_WIDTH);
+    }
+    if (slideIsLandscape[index]) {
+      drawPhotoMetadata(slideLeft[index], 0, SCREEN_WIDTH);
+    } else if (slideRight[index] >= 0) {
+      drawPhotoMetadata(slideLeft[index], 0, SCREEN_WIDTH / 2);
+      drawPhotoMetadata(slideRight[index], SCREEN_WIDTH / 2, SCREEN_WIDTH / 2);
+    } else {
+      drawPhotoMetadata(slideLeft[index], 0, SCREEN_WIDTH);
     }
     drawPhotoControls();
     lastSlideChange = millis();
@@ -916,6 +1130,17 @@ void showPhoto(int index) {
     slideBufferReady = true;
     currentPhoto = index;
     photoNumber = currentPhoto + 1;
+
+    // Metadata is drawn over the completed frame. Portraits each get their
+    // own date/GPS line; no network lookup or location service is used.
+    if (slideIsLandscape[index]) {
+      drawPhotoMetadata(slideLeft[index], 0, SCREEN_WIDTH);
+    } else if (slideRight[index] >= 0) {
+      drawPhotoMetadata(slideLeft[index], 0, SCREEN_WIDTH / 2);
+      drawPhotoMetadata(slideRight[index], SCREEN_WIDTH / 2, SCREEN_WIDTH / 2);
+    } else {
+      drawPhotoMetadata(slideLeft[index], 0, SCREEN_WIDTH);
+    }
   } else {
     Serial.println("New slide failed to decode; keeping previous slide visible.");
   }
