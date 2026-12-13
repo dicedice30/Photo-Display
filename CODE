@@ -121,7 +121,7 @@ uint16_t *currentSlideBuffer = nullptr;
 uint16_t *nextSlideBuffer = nullptr;
 uint16_t *transitionBuffer = nullptr;
 bool slideBufferReady = false;
-const int PHOTO_AREA_HEIGHT = 415;
+const int PHOTO_AREA_HEIGHT = 480;
 const int FADE_STEPS = 4;
 const int FADE_FRAME_DELAY_MS = 18;
 
@@ -674,18 +674,34 @@ void scanPhotos() {
 
 
 // Draw the touchscreen controls over the photograph
+// Minimal, unboxed transport controls. Neutral dim-white strokes keep
+// the controls visually quiet over the photograph (approximately 80% transparent).
 void drawPhotoControls() {
-  lcd.fillRect(0, 415, 800, 65, black);
+  const uint16_t controlColor = lcd.color565(105, 105, 105);
+  const int centerY = 450;
 
-  drawButton(35, 420, 220, 55, "PREVIOUS", blue);
+  // Previous: vertical bar + left-facing outline triangle.
+  lcd.drawFastVLine(125, centerY - 12, 24, controlColor);
+  lcd.drawLine(155, centerY - 14, 135, centerY, controlColor);
+  lcd.drawLine(135, centerY, 155, centerY + 14, controlColor);
+  lcd.drawLine(155, centerY + 14, 155, centerY - 14, controlColor);
 
-  drawButton(
-    290, 420, 220, 55,
-    slideshowPaused ? "PLAY" : "PAUSE",
-    green
-  );
+  // Play / pause: two slim bars while playing, a simple outline triangle
+  // while paused. No button fill, border, or colored background.
+  if (slideshowPaused) {
+    lcd.drawLine(390, centerY - 15, 390, centerY + 15, controlColor);
+    lcd.drawLine(390, centerY - 15, 415, centerY, controlColor);
+    lcd.drawLine(415, centerY, 390, centerY + 15, controlColor);
+  } else {
+    lcd.drawFastVLine(393, centerY - 14, 28, controlColor);
+    lcd.drawFastVLine(407, centerY - 14, 28, controlColor);
+  }
 
-  drawButton(545, 420, 220, 55, "NEXT", blue);
+  // Next: right-facing outline triangle + vertical bar.
+  lcd.drawLine(645, centerY - 14, 665, centerY, controlColor);
+  lcd.drawLine(665, centerY, 645, centerY + 14, controlColor);
+  lcd.drawLine(645, centerY + 14, 645, centerY - 14, controlColor);
+  lcd.drawFastVLine(675, centerY - 12, 24, controlColor);
 }
 
 
@@ -775,10 +791,9 @@ bool drawPhotoInRegion(int photoIndex, int regionX, int regionWidth) {
   const int orientedWidth = swapsAxes ? sourceHeight : sourceWidth;
   const int orientedHeight = swapsAxes ? sourceWidth : sourceHeight;
 
-  // Fit without cropping: target is the largest rectangle matching the photo's
-  // aspect ratio within this half/full-screen region and above the controls.
+  // Fit without cropping: use the entire display height; controls overlay the photo.
   float fit = (float)regionWidth / (float)orientedWidth;
-  float fitHeight = 415.0f / (float)orientedHeight;
+  float fitHeight = 480.0f / (float)orientedHeight;
   if (fitHeight < fit) fit = fitHeight;
   int targetWidth = (int)(orientedWidth * fit + 0.5f);
   int targetHeight = (int)(orientedHeight * fit + 0.5f);
@@ -811,7 +826,7 @@ bool drawPhotoInRegion(int photoIndex, int regionX, int regionWidth) {
   memset(renderBuffer, 0, bufferBytes);
 
   renderOriginX = regionX + (regionWidth - targetWidth) / 2;
-  renderOriginY = (415 - targetHeight) / 2;
+  renderOriginY = (480 - targetHeight) / 2;
   decodedImageWidth = decodedWidth;
   decodedImageHeight = decodedHeight;
   renderOrientation = orientation;
