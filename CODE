@@ -472,6 +472,10 @@ int photoNumber = 1;
 #define MAX_PHOTOS 100
 
 String photoFiles[MAX_PHOTOS];
+String photoMetaDateTime;
+String photoMetaCoordinates;
+bool photoMetaHasDate = false;
+bool photoMetaHasGPS = false;
 String photoMetaDateCache[MAX_PHOTOS];
 String photoMetaCoordinatesCache[MAX_PHOTOS];
 bool photoMetaHasDateCache[MAX_PHOTOS] = {};
@@ -1321,11 +1325,18 @@ uint16_t blendControlColor(uint16_t foreground, uint16_t background) {
 }
 
 void drawTranslucentControlRect(int x, int y, int w, int h, uint16_t color) {
+  uint16_t *frame = displayFrameBuffersReady
+                      ? (uint16_t *)displayFrameBuffers[displayBackIndex] : nullptr;
+  if (!frame) {
+    for (int py = y; py < y + h; ++py)
+      for (int px = x; px < x + w; ++px)
+        lcd.drawPixel(px, py, blendControlColor(color, lcd.readPixel(px, py)));
+    return;
+  }
   for (int py = y; py < y + h; ++py) {
-    for (int px = x; px < x + w; ++px) {
-      uint16_t background = lcd.readPixel(px, py);
-      lcd.drawPixel(px, py, blendControlColor(color, background));
-    }
+    uint16_t *row = frame + (size_t)py * SCREEN_WIDTH + x;
+    for (int px = 0; px < w; ++px)
+      row[px] = blendControlColor(color, row[px]);
   }
 }
 
@@ -1347,8 +1358,14 @@ void drawTranslucentControlTriangle(int x1, int y1, int x2, int y2,
       int e3 = controlTriangleEdge(x3, y3, x1, y1, px, py);
       if ((e1 >= 0 && e2 >= 0 && e3 >= 0) ||
           (e1 <= 0 && e2 <= 0 && e3 <= 0)) {
-        uint16_t background = lcd.readPixel(px, py);
-        lcd.drawPixel(px, py, blendControlColor(color, background));
+        uint16_t *frame = displayFrameBuffersReady
+                            ? (uint16_t *)displayFrameBuffers[displayBackIndex] : nullptr;
+        if (frame) {
+          const size_t offset = (size_t)py * SCREEN_WIDTH + px;
+          frame[offset] = blendControlColor(color, frame[offset]);
+        } else {
+          lcd.drawPixel(px, py, blendControlColor(color, lcd.readPixel(px, py)));
+        }
       }
     }
   }
@@ -1649,11 +1666,6 @@ bool playStartupAnimation() {
 // ==================================================
 // EXIF DATE/TIME AND GPS METADATA
 // ==================================================
-
-String photoMetaDateTime;
-String photoMetaCoordinates;
-bool photoMetaHasDate = false;
-bool photoMetaHasGPS = false;
 
 uint16_t exifU16(File &file, uint32_t offset, bool littleEndian) {
   if (!file.seek(offset)) return 0;
