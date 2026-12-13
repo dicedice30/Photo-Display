@@ -1072,9 +1072,56 @@ void scanPhotos() {
 }
 
 
-// Draw the touchscreen controls over the photograph
-// Minimal, unboxed transport controls. Neutral dim-white strokes keep
-// the controls visually quiet over the photograph (approximately 80% transparent).
+// Draw a pixel with 50% opacity by blending it with the photograph beneath it.
+uint16_t blendControlColor(uint16_t foreground, uint16_t background) {
+  uint8_t fr = (foreground >> 11) & 0x1F;
+  uint8_t fg = (foreground >> 5) & 0x3F;
+  uint8_t fb = foreground & 0x1F;
+  uint8_t br = (background >> 11) & 0x1F;
+  uint8_t bg = (background >> 5) & 0x3F;
+  uint8_t bb = background & 0x1F;
+
+  return ((uint16_t)((fr + br) / 2) << 11) |
+         ((uint16_t)((fg + bg) / 2) << 5) |
+         (uint16_t)((fb + bb) / 2);
+}
+
+void drawTranslucentControlRect(int x, int y, int w, int h, uint16_t color) {
+  for (int py = y; py < y + h; ++py) {
+    for (int px = x; px < x + w; ++px) {
+      uint16_t background = lcd.readPixel(px, py);
+      lcd.drawPixel(px, py, blendControlColor(color, background));
+    }
+  }
+}
+
+int controlTriangleEdge(int ax, int ay, int bx, int by, int px, int py) {
+  return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
+}
+
+void drawTranslucentControlTriangle(int x1, int y1, int x2, int y2,
+                                    int x3, int y3, uint16_t color) {
+  int minX = min(x1, min(x2, x3));
+  int maxX = max(x1, max(x2, x3));
+  int minY = min(y1, min(y2, y3));
+  int maxY = max(y1, max(y2, y3));
+
+  for (int py = minY; py <= maxY; ++py) {
+    for (int px = minX; px <= maxX; ++px) {
+      int e1 = controlTriangleEdge(x1, y1, x2, y2, px, py);
+      int e2 = controlTriangleEdge(x2, y2, x3, y3, px, py);
+      int e3 = controlTriangleEdge(x3, y3, x1, y1, px, py);
+      if ((e1 >= 0 && e2 >= 0 && e3 >= 0) ||
+          (e1 <= 0 && e2 <= 0 && e3 <= 0)) {
+        uint16_t background = lcd.readPixel(px, py);
+        lcd.drawPixel(px, py, blendControlColor(color, background));
+      }
+    }
+  }
+}
+
+// Draw the touchscreen controls over the photograph.
+// The transport icons are blended 50% with the image beneath them.
 void drawNavigationPressFeedback(bool previous) {
   DisplayFrameScope displayFrame;
   const uint16_t pressFill = lcd.color565(35, 125, 88);
@@ -1116,33 +1163,24 @@ void drawPhotoControls() {
     }
   }
 
-  // High-contrast white controls with a dark outline for visibility on photos.
+  // White symbols are blended 50% with the photo for a softer appearance.
   const uint16_t controlColor = lcd.color565(248, 248, 248);
-  const uint16_t shadowColor = lcd.color565(25, 25, 25);
-  const int centerY = 450;
 
   // Previous: bar + filled left-facing triangle.
-  lcd.fillRect(116, 436, 5, 28, shadowColor);
-  lcd.fillTriangle(153, 434, 153, 466, 128, 450, shadowColor);
-  lcd.fillRect(118, 437, 3, 26, controlColor);
-  lcd.fillTriangle(150, 436, 150, 464, 128, 450, controlColor);
+  drawTranslucentControlRect(118, 437, 3, 26, controlColor);
+  drawTranslucentControlTriangle(150, 436, 150, 464, 128, 450, controlColor);
 
   // Paused = right-facing play triangle; playing = two pause bars.
   if (slideshowPaused) {
-    lcd.fillTriangle(391, 433, 391, 467, 420, 450, shadowColor);
-    lcd.fillTriangle(394, 436, 394, 464, 416, 450, controlColor);
+    drawTranslucentControlTriangle(394, 436, 394, 464, 416, 450, controlColor);
   } else {
-    lcd.fillRect(388, 434, 9, 32, shadowColor);
-    lcd.fillRect(405, 434, 9, 32, shadowColor);
-    lcd.fillRect(390, 436, 5, 28, controlColor);
-    lcd.fillRect(407, 436, 5, 28, controlColor);
+    drawTranslucentControlRect(390, 436, 5, 28, controlColor);
+    drawTranslucentControlRect(407, 436, 5, 28, controlColor);
   }
 
   // Next: filled right-facing triangle + bar.
-  lcd.fillTriangle(647, 434, 647, 466, 672, 450, shadowColor);
-  lcd.fillRect(679, 436, 5, 28, shadowColor);
-  lcd.fillTriangle(650, 436, 650, 464, 672, 450, controlColor);
-  lcd.fillRect(677, 437, 3, 26, controlColor);
+  drawTranslucentControlTriangle(650, 436, 650, 464, 672, 450, controlColor);
+  drawTranslucentControlRect(677, 437, 3, 26, controlColor);
 }
 
 
