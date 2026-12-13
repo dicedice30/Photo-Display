@@ -616,7 +616,6 @@ void handleTouch(int x, int y) {
       }
     }
   }
-}
 
   if (frameScreen == SCREEN_WIFI_QR) {
     if (y >= 375 && y <= 460) {
