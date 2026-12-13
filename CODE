@@ -124,7 +124,16 @@ public:
 // Pre-rotate generated graphics colors so the panel displays the intended RGB.
 // JPEGDEC's decoded pixel data is not passed through this helper.
 uint16_t displayColor565(uint8_t r, uint8_t g, uint8_t b) {
-  return lcd.color565(b, r, g);
+  // Raw RGB565 test shows the panel maps packed R->B, G->R, B->G.
+  // Pre-rotate channels in the inverse direction so UI colors render correctly.
+  // Pack explicitly instead of using lcd.color565(), keeping this conversion
+  // independent of any LovyanGFX color-order configuration.
+  const uint8_t panelR = b;
+  const uint8_t panelG = r;
+  const uint8_t panelB = g;
+  return ((uint16_t)(panelR & 0xF8) << 8) |
+         ((uint16_t)(panelG & 0xFC) << 3) |
+         ((uint16_t)panelB >> 3);
 }
 
 // Use LovyanGFX's built-in sans-serif bitmap font. The existing screen
