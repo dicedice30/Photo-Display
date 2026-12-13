@@ -1,4 +1,5 @@
 
+#include <JPEGDEC.h>
 #include <WebServer.h>
 #include <Arduino.h>
 #include <Wire.h>
@@ -11,12 +12,13 @@
 #include <lgfx/v1/platforms/esp32s3/Panel_RGB.hpp>
 #include <lgfx/v1/platforms/esp32s3/Bus_RGB.hpp>
 
+
 // ==================================================
 // WIFI SETTINGS
 // ==================================================
 
 const char* WIFI_SSID = "KJ Boogies";
-const char* WIFI_PASSWORD = "XXXXXXXXXXXX";
+const char* WIFI_PASSWORD = "Maggie2026";
 
 bool wifiConnected = false;
 
@@ -98,8 +100,23 @@ public:
   }
 };
 
-LGFX lcd;
-PCA9557 Out;
+   LGFX lcd;
+   PCA9557 Out;
+   JPEGDEC jpeg;
+
+// Draw each decoded JPEG block directly to the display
+
+int drawJPEG(JPEGDRAW *pDraw) {
+  lcd.pushImage(
+    pDraw->x,
+    pDraw->y,
+    pDraw->iWidth,
+    pDraw->iHeight,
+    pDraw->pPixels
+  );
+
+  return 1;
+}
 
 // Existing touchscreen driver
 #include "touch.h"
@@ -605,6 +622,7 @@ void drawPhotoControls() {
 
 
 // Display a photograph with its original proportions
+
 void showPhoto(int index) {
   if (photoCount == 0) {
     lcd.fillScreen(black);
@@ -624,61 +642,91 @@ void showPhoto(int index) {
   Serial.println();
   Serial.println("Displaying: " + path);
 
-  int imageWidth = 0;
-  int imageHeight = 0;
-
   lcd.fillScreen(black);
 
-  if (!readJpegDimensions(path.c_str(),
-                          imageWidth, imageHeight)) {
-    Serial.println("Could not read JPEG dimensions.");
+  File file = SD.open(path.c_str(), FILE_READ);
+
+  if (!file) {
+    Serial.println("Could not open JPEG file.");
     return;
   }
 
-  Serial.printf("Original dimensions: %d x %d\n",
-                imageWidth, imageHeight);
+  if (!jpeg.open(file, drawJPEG)) {
+    Serial.println("JPEGDEC could not open image.");
+    file.close();
+    return;
+  }
+jpeg.setPixelType(RGB565_LITTLE_ENDIAN);
+lcd.setSwapBytes(true);
+  int imageWidth = jpeg.getWidth();
+  int imageHeight = jpeg.getHeight();
+  int orientation = jpeg.getOrientation();
 
-  // Calculate the scale needed to fit the entire image
-  float scaleX = (float)SCREEN_WIDTH / imageWidth;
-  float scaleY = (float)SCREEN_HEIGHT / imageHeight;
-
-  float scale = min(scaleX, scaleY);
-
-  // Calculate centered position
-  int displayWidth = (int)(imageWidth * scale + 0.5f);
-  int displayHeight = (int)(imageHeight * scale + 0.5f);
-
-  int x = (SCREEN_WIDTH - displayWidth) / 2;
-  int y = (SCREEN_HEIGHT - displayHeight) / 2;
-
-  Serial.printf("Display size: %d x %d\n",
-                displayWidth, displayHeight);
-
-  // LovyanGFX accepts floating-point JPEG scaling
-  bool success = lcd.drawJpgFile(
-    SD,
-    path.c_str(),
-    x,
-    y,
-    0,
-    0,
-    0,
-    0,
-    scale,
-    scale
+  Serial.printf(
+    "JPEG dimensions: %d x %d | EXIF orientation: %d\n",
+    imageWidth, imageHeight, orientation
   );
 
-  Serial.println(success ?
-    "JPEG displayed successfully." :
-    "JPEG display failed.");
+  // EXIF orientations 5-8 rotate the image by 90 degrees.
+  if (orientation >= 5 && orientation <= 8) {
+    int temp = imageWidth;
+    imageWidth = imageHeight;
+    imageHeight = temp;
+  }
+
+  // Select the smallest decoder reduction needed
+  // to fit inside the photograph area.
+  int options = JPEG_AUTO_ROTATE;
+  int outputWidth = imageWidth;
+  int outputHeight = imageHeight;
+
+  if (outputWidth > SCREEN_WIDTH || outputHeight > 415) {
+    options |= JPEG_SCALE_HALF;
+    outputWidth /= 2;
+    outputHeight /= 2;
+  }
+
+  if (outputWidth > SCREEN_WIDTH || outputHeight > 415) {
+    options &= ~JPEG_SCALE_HALF;
+    options |= JPEG_SCALE_QUARTER;
+    outputWidth = imageWidth / 4;
+    outputHeight = imageHeight / 4;
+  }
+
+  if (outputWidth > SCREEN_WIDTH || outputHeight > 415) {
+    options &= ~JPEG_SCALE_QUARTER;
+    options |= JPEG_SCALE_EIGHTH;
+    outputWidth = imageWidth / 8;
+    outputHeight = imageHeight / 8;
+  }
+
+  int x = (SCREEN_WIDTH - outputWidth) / 2;
+  int y = (415 - outputHeight) / 2;
+
+  Serial.printf(
+    "Rendering at %d x %d, position %d,%d\n",
+    outputWidth, outputHeight, x, y
+  );
+
+  bool success = jpeg.decode(x, y, options);
+
+  jpeg.close();
+
+  Serial.println(
+    success ? "JPEG decoded successfully."
+            : "JPEG decoding failed."
+  );
 
   drawPhotoControls();
 
-  Serial.printf("Photo %d of %d\n",
-                currentPhoto + 1, photoCount);
+  Serial.printf(
+    "Photo %d of %d\n",
+    currentPhoto + 1, photoCount
+  );
 
   lastSlideChange = millis();
 }
+
 
 
 // ==================================================
