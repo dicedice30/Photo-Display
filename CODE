@@ -115,6 +115,37 @@ int renderTargetWidth = 0;
 int renderTargetHeight = 0;
 uint16_t *renderBuffer = nullptr;
 
+// Full-slide PSRAM buffers keep the current image visible while the next
+// slide is decoded, then present the completed slide with a short crossfade.
+uint16_t *currentSlideBuffer = nullptr;
+uint16_t *nextSlideBuffer = nullptr;
+uint16_t *transitionBuffer = nullptr;
+bool slideBufferReady = false;
+const int PHOTO_AREA_HEIGHT = 415;
+const int FADE_STEPS = 4;
+const int FADE_FRAME_DELAY_MS = 18;
+
+bool allocateSlideBuffers() {
+  if (currentSlideBuffer && nextSlideBuffer && transitionBuffer) return true;
+  const size_t bytes = (size_t)SCREEN_WIDTH * PHOTO_AREA_HEIGHT * sizeof(uint16_t);
+  currentSlideBuffer = (uint16_t *)ps_malloc(bytes);
+  nextSlideBuffer = (uint16_t *)ps_malloc(bytes);
+  transitionBuffer = (uint16_t *)ps_malloc(bytes);
+  if (!currentSlideBuffer || !nextSlideBuffer || !transitionBuffer) {
+    Serial.println("Could not allocate slideshow transition buffers.");
+    if (currentSlideBuffer) free(currentSlideBuffer);
+    if (nextSlideBuffer) free(nextSlideBuffer);
+    if (transitionBuffer) free(transitionBuffer);
+    currentSlideBuffer = nextSlideBuffer = transitionBuffer = nullptr;
+    return false;
+  }
+  memset(currentSlideBuffer, 0, bytes);
+  memset(nextSlideBuffer, 0, bytes);
+  memset(transitionBuffer, 0, bytes);
+  slideBufferReady = false;
+  return true;
+}
+
 int drawJPEG(JPEGDRAW *pDraw) {
   if (!renderBuffer || renderTargetWidth <= 0 || renderTargetHeight <= 0) return 0;
 
@@ -795,7 +826,16 @@ bool drawPhotoInRegion(int photoIndex, int regionX, int regionWidth) {
   jpeg.close();
   file.close();
 
-  if (success) {
+  if (success && nextSlideBuffer) {
+    // Compose into the off-screen slide. Both portraits are ready before
+    // the display changes, eliminating the staggered left/right redraw.
+    for (int row = 0; row < targetHeight; row++) {
+      uint16_t *destination = nextSlideBuffer +
+        (renderOriginY + row) * SCREEN_WIDTH + renderOriginX;
+      const uint16_t *source = renderBuffer + row * targetWidth;
+      memcpy(destination, source, (size_t)targetWidth * sizeof(uint16_t));
+    }
+  } else if (success) {
     lcd.pushImage(renderOriginX, renderOriginY, targetWidth, targetHeight, renderBuffer);
   }
   free(renderBuffer);
@@ -814,9 +854,29 @@ void showPhoto(int index) {
   }
   if (index < 0 || index >= slideCount) return;
 
-  currentPhoto = index;
-  photoNumber = currentPhoto + 1;
-  lcd.fillScreen(black);
+  if (!allocateSlideBuffers()) {
+    Serial.println("Transition buffers unavailable; using direct rendering.");
+    currentPhoto = index;
+    photoNumber = currentPhoto + 1;
+    lcd.fillScreen(black);
+    bool directSuccess = true;
+    if (slideIsLandscape[index]) {
+      directSuccess = drawPhotoInRegion(slideLeft[index], 0, SCREEN_WIDTH);
+    } else if (slideRight[index] >= 0) {
+      directSuccess = drawPhotoInRegion(slideLeft[index], 0, SCREEN_WIDTH / 2);
+      directSuccess = drawPhotoInRegion(slideRight[index], SCREEN_WIDTH / 2,
+                                        SCREEN_WIDTH / 2) && directSuccess;
+    } else {
+      directSuccess = drawPhotoInRegion(slideLeft[index], 0, SCREEN_WIDTH);
+    }
+    drawPhotoControls();
+    lastSlideChange = millis();
+    return;
+  }
+
+  // Decode the complete next slide off-screen while the current photo stays up.
+  const size_t frameBytes = (size_t)SCREEN_WIDTH * PHOTO_AREA_HEIGHT * sizeof(uint16_t);
+  memset(nextSlideBuffer, 0, frameBytes);
   bool success = true;
 
   if (slideIsLandscape[index]) {
@@ -826,8 +886,37 @@ void showPhoto(int index) {
     success = drawPhotoInRegion(slideRight[index], SCREEN_WIDTH / 2,
                                 SCREEN_WIDTH / 2) && success;
   } else {
-    // An odd, unpaired portrait is centered across the full display.
     success = drawPhotoInRegion(slideLeft[index], 0, SCREEN_WIDTH);
+  }
+
+  if (success) {
+    if (!slideBufferReady) {
+      lcd.pushImage(0, 0, SCREEN_WIDTH, PHOTO_AREA_HEIGHT, nextSlideBuffer);
+    } else {
+      // Four quick RGB565 blend steps; each pass presents the entire slide.
+      for (int step = 1; step <= FADE_STEPS; step++) {
+        const int oldWeight = FADE_STEPS - step;
+        for (int p = 0; p < SCREEN_WIDTH * PHOTO_AREA_HEIGHT; p++) {
+          const uint16_t oldPixel = currentSlideBuffer[p];
+          const uint16_t newPixel = nextSlideBuffer[p];
+          const int r = (((oldPixel >> 11) & 0x1F) * oldWeight +
+                         ((newPixel >> 11) & 0x1F) * step) / FADE_STEPS;
+          const int g = (((oldPixel >> 5) & 0x3F) * oldWeight +
+                         ((newPixel >> 5) & 0x3F) * step) / FADE_STEPS;
+          const int b = ((oldPixel & 0x1F) * oldWeight +
+                         (newPixel & 0x1F) * step) / FADE_STEPS;
+          transitionBuffer[p] = (uint16_t)((r << 11) | (g << 5) | b);
+        }
+        lcd.pushImage(0, 0, SCREEN_WIDTH, PHOTO_AREA_HEIGHT, transitionBuffer);
+        if (step < FADE_STEPS) delay(FADE_FRAME_DELAY_MS);
+      }
+    }
+    memcpy(currentSlideBuffer, nextSlideBuffer, frameBytes);
+    slideBufferReady = true;
+    currentPhoto = index;
+    photoNumber = currentPhoto + 1;
+  } else {
+    Serial.println("New slide failed to decode; keeping previous slide visible.");
   }
 
   drawPhotoControls();
