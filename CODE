@@ -618,12 +618,11 @@ void handleTouch(int x, int y) {
   uiOpenedAt = millis();
   if (frameScreen == SCREEN_MENU) {
     if (y < 90 && x > 650) { returnToSlideshow(); return; }
-    if (y >= 175 && y <= 340) {
+    if (y >= 175 && y <= 365) {
       if (x < 300) { returnToSlideshow(); }
       else if (x < 510) { galleryPage=0; frameScreen=SCREEN_PHOTOS; drawPhotoGallery(); }
       else { frameScreen=SCREEN_SETTINGS; drawBrightnessSettings(); }
-    } else if (y > 350 && x >= 600) { frameScreen=SCREEN_COLOR_TEST; drawColorTestScreen(); }
-    else if (y > 350) returnToSlideshow();
+    } else if (y > 365) returnToSlideshow();
     return;
   }
 
