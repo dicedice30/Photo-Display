@@ -236,21 +236,35 @@ void beginPuppyLoader() {
   const uint16_t forest = lcd.color565(18, 55, 42);
   const uint16_t cream = lcd.color565(255, 248, 226);
   const uint16_t gold = lcd.color565(231, 177, 75);
+
+  // Cleaner side-profile puppy silhouette: rounded body, raised head,
+  // floppy ear, short legs, muzzle and a separately animated tail.
   lcd.fillRoundRect(PUPPY_X + 8, PUPPY_Y + 4, 164, 108, 18, forest);
-  lcd.fillEllipse(PUPPY_X + 82, PUPPY_Y + 58, 32, 20, cream);
-  lcd.fillCircle(PUPPY_X + 119, PUPPY_Y + 43, 20, cream);
-  lcd.fillTriangle(PUPPY_X + 111, PUPPY_Y + 29,
-                   PUPPY_X + 101, PUPPY_Y + 10,
-                   PUPPY_X + 124, PUPPY_Y + 24, cream);
-  lcd.fillEllipse(PUPPY_X + 137, PUPPY_Y + 49, 12, 8, cream);
-  lcd.fillCircle(PUPPY_X + 145, PUPPY_Y + 47, 3, forest);
-  lcd.fillRoundRect(PUPPY_X + 57, PUPPY_Y + 68, 10, 22, 4, cream);
-  lcd.fillRoundRect(PUPPY_X + 91, PUPPY_Y + 68, 10, 22, 4, cream);
-  lcd.fillRoundRect(PUPPY_X + 119, PUPPY_Y + 60, 9, 22, 4, cream);
-  // Tail held in a raised wagging pose while the image loads.
-  lcd.fillTriangle(PUPPY_X + 53, PUPPY_Y + 51,
-                   PUPPY_X + 31, PUPPY_Y + 26,
-                   PUPPY_X + 43, PUPPY_Y + 58, gold);
+  // Tail: three restrained positions to suggest a wag.
+  const uint8_t pose = (millis() / 130) % 3;
+  if (pose == 0) {
+    lcd.fillTriangle(PUPPY_X + 49, PUPPY_Y + 58,
+                     PUPPY_X + 24, PUPPY_Y + 31,
+                     PUPPY_X + 43, PUPPY_Y + 65, cream);
+  } else if (pose == 1) {
+    lcd.fillTriangle(PUPPY_X + 49, PUPPY_Y + 58,
+                     PUPPY_X + 20, PUPPY_Y + 53,
+                     PUPPY_X + 45, PUPPY_Y + 66, cream);
+  } else {
+    lcd.fillTriangle(PUPPY_X + 49, PUPPY_Y + 58,
+                     PUPPY_X + 27, PUPPY_Y + 83,
+                     PUPPY_X + 45, PUPPY_Y + 66, cream);
+  }
+  // Body and legs.
+  lcd.fillEllipse(PUPPY_X + 83, PUPPY_Y + 62, 39, 23, cream);
+  lcd.fillRoundRect(PUPPY_X + 59, PUPPY_Y + 72, 12, 25, 5, cream);
+  lcd.fillRoundRect(PUPPY_X + 91, PUPPY_Y + 72, 12, 25, 5, cream);
+  // Neck, head, floppy ear and muzzle.
+  lcd.fillRoundRect(PUPPY_X + 103, PUPPY_Y + 48, 19, 30, 8, cream);
+  lcd.fillCircle(PUPPY_X + 119, PUPPY_Y + 42, 21, cream);
+  lcd.fillEllipse(PUPPY_X + 108, PUPPY_Y + 48, 10, 18, gold);
+  lcd.fillEllipse(PUPPY_X + 138, PUPPY_Y + 51, 14, 9, cream);
+  lcd.fillCircle(PUPPY_X + 149, PUPPY_Y + 49, 3, forest);
   lcd.setTextColor(cream);
   setUIFont(1, true);
   lcd.setTextDatum(MC_DATUM);
@@ -521,7 +535,7 @@ void handleTouch(int x, int y) {
       if (slideCount > 0) {
         drawNavigationPressFeedback(true);
         delay(90);
-        showPhoto(currentPhoto > 0 ? currentPhoto - 1 : slideCount - 1);
+        showPhoto(currentPhoto > 0 ? currentPhoto - 1 : slideCount - 1, true);
       }
     } else if (y >= 415 && y <= 480 && x >= 325 && x <= 475) {
       slideshowPaused = !slideshowPaused;
@@ -531,7 +545,7 @@ void handleTouch(int x, int y) {
       if (slideCount > 0) {
         drawNavigationPressFeedback(false);
         delay(90);
-        showPhoto((currentPhoto + 1) % slideCount);
+        showPhoto((currentPhoto + 1) % slideCount, true);
       }
     } else {
       frameScreen = SCREEN_MENU;
@@ -1653,7 +1667,7 @@ void drawPhotoMetadata(int photoIndex, int regionX, int regionWidth) {
 }
 
 // Display the selected slideshow state.
-void showPhoto(int index) {
+void showPhoto(int index, bool showLoader = false) {
   if (slideCount == 0) {
     lcd.fillScreen(black);
     lcd.setTextColor(white);
@@ -1691,8 +1705,8 @@ void showPhoto(int index) {
     return;
   }
 
-  // Show a single loading indicator, then decode without touching the display.
-  beginPuppyLoader();
+  // Only show the loader for photo changes explicitly requested by touch.
+  if (showLoader) beginPuppyLoader();
   const size_t frameBytes = (size_t)SCREEN_WIDTH * PHOTO_AREA_HEIGHT * sizeof(uint16_t);
   memset(nextSlideBuffer, 0, frameBytes);
   bool success = true;
@@ -1707,7 +1721,7 @@ void showPhoto(int index) {
     success = drawPhotoInRegion(slideLeft[index], 0, SCREEN_WIDTH);
   }
 
-  endPuppyLoader(!success);
+  if (showLoader) endPuppyLoader(!success);
 
   if (success) {
     {
