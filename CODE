@@ -167,7 +167,12 @@ void beginDisplayFrame() {
 
 void endDisplayFrame() {
   if (!displayFrameBuffersReady || displayFrameDepth == 0) return;
-  if (--displayFrameDepth != 0) return;
+  if (--displayFrameDepth != 0) {
+    // Every nested begin took the recursive mutex; release the matching
+    // recursion level before returning to the outer display-frame scope.
+    if (displayFrameMutex) xSemaphoreGiveRecursive(displayFrameMutex);
+    return;
+  }
   uint8_t *completed = displayFrameBuffers[displayBackIndex];
   if (lcd._bus_instance.presentFrameBuffer(completed, 100)) {
     int oldFront = displayFrontIndex;
@@ -1944,9 +1949,8 @@ void showPhoto(int index, bool showLoader = false) {
     currentPhoto = index;
     photoNumber = currentPhoto + 1;
 
-    // Metadata is drawn over the completed frame. Portraits each get their
-    // own date/GPS line; no network lookup or location service is used.
-    drawSlideMetadata(index);
+    // drawPhotoControls() restores the strip and adds cached metadata in
+    // the same framebuffer presentation, avoiding an extra full-screen swap.
   } else {
     Serial.println("New slide failed to decode; keeping previous slide visible.");
   }
