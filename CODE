@@ -951,8 +951,8 @@ bool drawJpegPathInRegion(const String &photoPath, int regionX, int regionWidth)
   renderTargetWidth = targetWidth;
   renderTargetHeight = targetHeight;
 
-  Serial.printf("Photo %d: source %d x %d, EXIF %d; output %d x %d at %d,%d (decode 1/%d)\n",
-                photoIndex + 1, sourceWidth, sourceHeight, orientation,
+  Serial.printf("JPEG: source %d x %d, EXIF %d; output %d x %d at %d,%d (decode 1/%d)\n",
+                sourceWidth, sourceHeight, orientation,
                 targetWidth, targetHeight, renderOriginX, renderOriginY, divisor);
 
   bool success = jpeg.decode(renderOriginX, renderOriginY, options);
