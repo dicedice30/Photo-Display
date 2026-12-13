@@ -7,6 +7,9 @@
 #include <SD.h>
 #include <WiFi.h>
 #include <Preferences.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
 #include "qrcode.h"
 
 #include <PCA9557.h>
@@ -129,9 +132,11 @@ int displayFrontIndex = 0;
 int displayBackIndex = 1;
 uint8_t displayFrameDepth = 0;
 bool displayFrameBuffersReady = false;
+SemaphoreHandle_t displayFrameMutex = nullptr;
 
 void beginDisplayFrame() {
   if (!displayFrameBuffersReady) return;
+  if (displayFrameMutex) xSemaphoreTake(displayFrameMutex, portMAX_DELAY);
   if (displayFrameDepth++ == 0) {
     const size_t bytes = (size_t)SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(uint16_t);
     memcpy(displayFrameBuffers[displayBackIndex], displayFrameBuffers[displayFrontIndex], bytes);
@@ -151,6 +156,7 @@ void endDisplayFrame() {
     Serial.println("VSYNC framebuffer presentation timed out; retaining current frame.");
   }
   lcd._panel_instance.setDrawBuffer(displayFrameBuffers[displayBackIndex]);
+  if (displayFrameMutex) xSemaphoreGive(displayFrameMutex);
 }
 
 bool initializeDisplayFrameBuffers() {
@@ -216,11 +222,70 @@ bool allocateSlideBuffers() {
   return true;
 }
 
-// One-shot puppy loading indicator. It is drawn only once before JPEG
-// decoding; no framebuffer swaps or drawing occur inside the JPEG callback.
+// Touch-triggered animated dog loader adapted from the 15-pose
+// wagging-tail drawing in minafletcher/Dog-Animation. The browser Canvas
+// implementation is re-drawn with native LovyanGFX primitives.
 const int PUPPY_X = 310, PUPPY_Y = 180, PUPPY_W = 180, PUPPY_H = 120;
 uint16_t puppyLoaderBackground[PUPPY_W * PUPPY_H];
 bool puppyLoaderBackgroundSaved = false;
+volatile bool puppyAnimationRunning = false;
+TaskHandle_t puppyAnimationTaskHandle = nullptr;
+
+void drawPuppyTailPose(uint8_t pose) {
+  const uint16_t forest = lcd.color565(18, 55, 42);
+  const uint16_t cream = lcd.color565(255, 248, 226);
+  const int baseX = PUPPY_X + 137;
+  const int baseY = PUPPY_Y + 58;
+  const int tipOffsets[15] = {-23,-19,-15,-10,-5,0,5,10,15,20,23,19,14,8,2};
+  const int tipXOffsets[15] = {18,21,24,26,27,27,26,25,23,21,19,18,18,18,18};
+  const int tipX = baseX + tipXOffsets[pose % 15];
+  const int tipY = baseY + tipOffsets[pose % 15];
+  // Clear only the tail's small drawing area, then paint its new pose.
+  lcd.fillRect(PUPPY_X + 132, PUPPY_Y + 24, 44, 48, forest);
+  lcd.fillTriangle(baseX - 3, baseY - 5, tipX, tipY, baseX + 3, baseY + 5, cream);
+  lcd.fillCircle(tipX, tipY, 3, cream);
+}
+
+void drawPuppyBase() {
+  const uint16_t forest = lcd.color565(18, 55, 42);
+  const uint16_t cream = lcd.color565(255, 248, 226);
+  const uint16_t tan = lcd.color565(153, 116, 62);
+  const uint16_t red = lcd.color565(214, 91, 91);
+  lcd.fillRoundRect(PUPPY_X + 8, PUPPY_Y + 4, 164, 108, 18, forest);
+
+  // Legs and body: a compact side-on white dog inspired by the reference art.
+  lcd.fillRoundRect(PUPPY_X + 87, PUPPY_Y + 69, 12, 25, 5, cream);
+  lcd.fillRoundRect(PUPPY_X + 116, PUPPY_Y + 69, 12, 25, 5, cream);
+  lcd.fillEllipse(PUPPY_X + 108, PUPPY_Y + 59, 35, 22, cream);
+  lcd.fillEllipse(PUPPY_X + 105, PUPPY_Y + 44, 13, 15, tan);
+
+  // Neck and head facing left.
+  lcd.fillRoundRect(PUPPY_X + 57, PUPPY_Y + 48, 22, 29, 8, cream);
+  lcd.fillCircle(PUPPY_X + 54, PUPPY_Y + 43, 22, cream);
+  lcd.fillEllipse(PUPPY_X + 42, PUPPY_Y + 47, 9, 17, tan);
+  lcd.fillEllipse(PUPPY_X + 34, PUPPY_Y + 55, 12, 8, cream);
+  lcd.fillCircle(PUPPY_X + 24, PUPPY_Y + 54, 3, forest);
+
+  // Eye, mouth, collar and a small coat marking.
+  lcd.fillCircle(PUPPY_X + 48, PUPPY_Y + 38, 2, forest);
+  lcd.drawLine(PUPPY_X + 35, PUPPY_Y + 63, PUPPY_X + 43, PUPPY_Y + 66, forest);
+  lcd.fillRoundRect(PUPPY_X + 72, PUPPY_Y + 47, 5, 17, 2, red);
+  lcd.fillCircle(PUPPY_X + 119, PUPPY_Y + 55, 5, tan);
+}
+
+void puppyAnimationTask(void *parameter) {
+  uint8_t pose = 0;
+  while (puppyAnimationRunning) {
+    {
+      DisplayFrameScope frame;
+      drawPuppyTailPose(pose);
+    }
+    pose = (pose + 1) % 15;
+    vTaskDelay(pdMS_TO_TICKS(175));
+  }
+  puppyAnimationTaskHandle = nullptr;
+  vTaskDelete(nullptr);
+}
 
 void beginPuppyLoader() {
   if (!displayFrameBuffersReady) return;
@@ -232,47 +297,31 @@ void beginPuppyLoader() {
   }
   puppyLoaderBackgroundSaved = true;
 
-  DisplayFrameScope frame;
-  const uint16_t forest = lcd.color565(18, 55, 42);
-  const uint16_t cream = lcd.color565(255, 248, 226);
-  const uint16_t gold = lcd.color565(231, 177, 75);
-
-  // Cleaner side-profile puppy silhouette: rounded body, raised head,
-  // floppy ear, short legs, muzzle and a separately animated tail.
-  lcd.fillRoundRect(PUPPY_X + 8, PUPPY_Y + 4, 164, 108, 18, forest);
-  // Tail: three restrained positions to suggest a wag.
-  const uint8_t pose = (millis() / 130) % 3;
-  if (pose == 0) {
-    lcd.fillTriangle(PUPPY_X + 49, PUPPY_Y + 58,
-                     PUPPY_X + 24, PUPPY_Y + 31,
-                     PUPPY_X + 43, PUPPY_Y + 65, cream);
-  } else if (pose == 1) {
-    lcd.fillTriangle(PUPPY_X + 49, PUPPY_Y + 58,
-                     PUPPY_X + 20, PUPPY_Y + 53,
-                     PUPPY_X + 45, PUPPY_Y + 66, cream);
-  } else {
-    lcd.fillTriangle(PUPPY_X + 49, PUPPY_Y + 58,
-                     PUPPY_X + 27, PUPPY_Y + 83,
-                     PUPPY_X + 45, PUPPY_Y + 66, cream);
+  {
+    DisplayFrameScope frame;
+    drawPuppyBase();
+    drawPuppyTailPose(0);
+    const uint16_t cream = lcd.color565(255, 248, 226);
+    lcd.setTextColor(cream);
+    setUIFont(1, true);
+    lcd.setTextDatum(MC_DATUM);
+    lcd.drawString("LOADING PHOTO", PUPPY_X + PUPPY_W / 2, PUPPY_Y + 96);
+    lcd.setTextDatum(TL_DATUM);
   }
-  // Body and legs.
-  lcd.fillEllipse(PUPPY_X + 83, PUPPY_Y + 62, 39, 23, cream);
-  lcd.fillRoundRect(PUPPY_X + 59, PUPPY_Y + 72, 12, 25, 5, cream);
-  lcd.fillRoundRect(PUPPY_X + 91, PUPPY_Y + 72, 12, 25, 5, cream);
-  // Neck, head, floppy ear and muzzle.
-  lcd.fillRoundRect(PUPPY_X + 103, PUPPY_Y + 48, 19, 30, 8, cream);
-  lcd.fillCircle(PUPPY_X + 119, PUPPY_Y + 42, 21, cream);
-  lcd.fillEllipse(PUPPY_X + 108, PUPPY_Y + 48, 10, 18, gold);
-  lcd.fillEllipse(PUPPY_X + 138, PUPPY_Y + 51, 14, 9, cream);
-  lcd.fillCircle(PUPPY_X + 149, PUPPY_Y + 49, 3, forest);
-  lcd.setTextColor(cream);
-  setUIFont(1, true);
-  lcd.setTextDatum(MC_DATUM);
-  lcd.drawString("LOADING PHOTO", PUPPY_X + PUPPY_W / 2, PUPPY_Y + 96);
-  lcd.setTextDatum(TL_DATUM);
+
+  // Animate independently while JPEGDEC fills the off-screen photo buffer.
+  // A mutex serializes framebuffer presentation to prevent competing swaps.
+  puppyAnimationRunning = true;
+  if (xTaskCreatePinnedToCore(puppyAnimationTask, "puppyWag", 4096, nullptr,
+                              1, &puppyAnimationTaskHandle, 1) != pdPASS) {
+    puppyAnimationRunning = false;
+    puppyAnimationTaskHandle = nullptr;
+  }
 }
 
 void endPuppyLoader(bool restoreBackground) {
+  puppyAnimationRunning = false;
+  while (puppyAnimationTaskHandle != nullptr) delay(1);
   if (restoreBackground && puppyLoaderBackgroundSaved && displayFrameBuffersReady) {
     DisplayFrameScope frame;
     lcd.pushImage(PUPPY_X, PUPPY_Y, PUPPY_W, PUPPY_H, puppyLoaderBackground);
@@ -2042,6 +2091,7 @@ void setup() {
   }
 
   if (!ledcAttach(TFT_BL, 5000, 8)) Serial.println("Backlight PWM attach failed.");
+  displayFrameMutex = xSemaphoreCreateMutex();
   framePreferences.begin("photo-frame", false);
   backlightBrightness=framePreferences.getUChar("brightness",220);
   ledcWrite(TFT_BL,backlightBrightness);
