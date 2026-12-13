@@ -1598,23 +1598,26 @@ bool drawJpegPathInRegion(const String &photoPath, int regionX, int regionWidth)
     renderYMapCapacity = renderYMap ? (size_t)decodedHeight : 0;
   }
   if (renderXMap && renderYMap) {
+    // JPEGDEC's scale option reduces the callback coordinates. Map using the
+    // decoded dimensions, not the original JPEG dimensions; otherwise a 1/8
+    // decode is incorrectly reduced to roughly 1/8 of the target image size.
     if (!swapsAxes) {
       for (int x = 0; x < decodedWidth; ++x) {
         int ox = (orientation == 2 || orientation == 3) ? decodedWidth - 1 - x : x;
-        renderXMap[x] = (uint16_t)((int64_t)ox * targetWidth / orientedWidth);
+        renderXMap[x] = (uint16_t)((int64_t)ox * targetWidth / decodedWidth);
       }
       for (int y = 0; y < decodedHeight; ++y) {
         int oy = (orientation == 3 || orientation == 4) ? decodedHeight - 1 - y : y;
-        renderYMap[y] = (uint16_t)((int64_t)oy * targetHeight / orientedHeight);
+        renderYMap[y] = (uint16_t)((int64_t)oy * targetHeight / decodedHeight);
       }
     } else {
       for (int x = 0; x < decodedWidth; ++x) {
         int oy = (orientation == 7 || orientation == 8) ? decodedWidth - 1 - x : x;
-        renderXMap[x] = (uint16_t)((int64_t)oy * targetHeight / orientedHeight);
+        renderXMap[x] = (uint16_t)((int64_t)oy * targetHeight / decodedWidth);
       }
       for (int y = 0; y < decodedHeight; ++y) {
         int ox = (orientation == 6 || orientation == 7) ? decodedHeight - 1 - y : y;
-        renderYMap[y] = (uint16_t)((int64_t)ox * targetWidth / orientedWidth);
+        renderYMap[y] = (uint16_t)((int64_t)ox * targetWidth / decodedHeight);
       }
     }
   } else {
