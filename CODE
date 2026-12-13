@@ -45,11 +45,21 @@ bool webServerStarted = false;
 // DISPLAY CONFIGURATION
 // ==================================================
 
+class VSyncPanelRGB : public lgfx::Panel_RGB {
+public:
+  void setDrawBuffer(uint8_t *buffer) {
+    if (!_lines_buffer || !buffer) return;
+    const size_t stride = (size_t)width() * sizeof(uint16_t);
+    for (uint16_t y = 0; y < height(); ++y)
+      _lines_buffer[y] = buffer + (size_t)y * stride;
+  }
+};
+
 class LGFX : public lgfx::LGFX_Device {
 public:
 
   lgfx::Bus_RGB _bus_instance;
-  lgfx::Panel_RGB _panel_instance;
+  VSyncPanelRGB _panel_instance;
 
   LGFX() {
 
@@ -102,7 +112,55 @@ public:
 };
 
    LGFX lcd;
-   PCA9557 Out;
+
+uint8_t *displayFrameBuffers[2] = { nullptr, nullptr };
+int displayFrontIndex = 0;
+int displayBackIndex = 1;
+uint8_t displayFrameDepth = 0;
+bool displayFrameBuffersReady = false;
+
+void beginDisplayFrame() {
+  if (!displayFrameBuffersReady) return;
+  if (displayFrameDepth++ == 0) {
+    const size_t bytes = (size_t)SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(uint16_t);
+    memcpy(displayFrameBuffers[displayBackIndex], displayFrameBuffers[displayFrontIndex], bytes);
+    lcd._panel_instance.setDrawBuffer(displayFrameBuffers[displayBackIndex]);
+  }
+}
+
+void endDisplayFrame() {
+  if (!displayFrameBuffersReady || displayFrameDepth == 0) return;
+  if (--displayFrameDepth != 0) return;
+  uint8_t *completed = displayFrameBuffers[displayBackIndex];
+  if (lcd._bus_instance.presentFrameBuffer(completed, 100)) {
+    int oldFront = displayFrontIndex;
+    displayFrontIndex = displayBackIndex;
+    displayBackIndex = oldFront;
+  } else {
+    Serial.println("VSYNC framebuffer presentation timed out; retaining current frame.");
+  }
+  lcd._panel_instance.setDrawBuffer(displayFrameBuffers[displayBackIndex]);
+}
+
+bool initializeDisplayFrameBuffers() {
+  displayFrameBuffers[0] = lcd._bus_instance.getFrameBuffer(0);
+  displayFrameBuffers[1] = lcd._bus_instance.getFrameBuffer(1);
+  if (!displayFrameBuffers[0] || !displayFrameBuffers[1]) return false;
+  displayFrontIndex = 0;
+  displayBackIndex = 1;
+  displayFrameBuffersReady = true;
+  lcd._panel_instance.setDrawBuffer(displayFrameBuffers[displayBackIndex]);
+  Serial.printf("VSYNC RGB framebuffers: %p, %p\\n", displayFrameBuffers[0], displayFrameBuffers[1]);
+  return true;
+}
+
+class DisplayFrameScope {
+public:
+  DisplayFrameScope() { beginDisplayFrame(); }
+  ~DisplayFrameScope() { endDisplayFrame(); }
+};
+
+PCA9557 Out;
    JPEGDEC jpeg;
 
 // JPEGDEC does not apply EXIF orientation in this build. Decode blocks into
@@ -229,7 +287,6 @@ unsigned long screenOpenedAt = 0;
 const unsigned long MENU_TIMEOUT = 15000;
 Preferences framePreferences;
 int backlightBrightness = 220;
-const int BACKLIGHT_PWM_CHANNEL = 0;
 int galleryPage = 0;
 int gallerySelectedPhoto = -1;
 const int GALLERY_PAGE_SIZE = 6;
@@ -309,6 +366,7 @@ void drawButton(int x, int y, int w, int h,
 // ==================================================
 
 void drawInterface() {
+  DisplayFrameScope displayFrame;
 
   lcd.fillScreen(black);
 
@@ -373,6 +431,7 @@ void deleteSelectedPhoto();
 void applyBrightness(int value);
 
 void handleTouch(int x, int y) {
+  DisplayFrameScope displayFrame;
   Serial.printf("Touch: X=%d Y=%d\\n", x, y);
 
   if (frameScreen == SCREEN_SLIDESHOW) {
@@ -736,6 +795,7 @@ void scanPhotos() {
 // Minimal, unboxed transport controls. Neutral dim-white strokes keep
 // the controls visually quiet over the photograph (approximately 80% transparent).
 void drawPhotoControls() {
+  DisplayFrameScope displayFrame;
   const uint16_t controlColor = lcd.color565(51, 51, 51);
   const int centerY = 450;
 
@@ -840,7 +900,7 @@ bool drawPhotoInRegion(int photoIndex, int regionX, int regionWidth) {
 
   // Keep the known-good RGB565 byte-order settings.
   jpeg.setPixelType(RGB565_LITTLE_ENDIAN);
-  lcd.setSwapBytes(true);
+  lcd.setSwapBytes(false);
 
   const int sourceWidth = jpeg.getWidth();
   const int sourceHeight = jpeg.getHeight();
@@ -1094,6 +1154,7 @@ void readPhotoMetadata(const char *path) {
 }
 
 void drawPhotoMetadata(int photoIndex, int regionX, int regionWidth) {
+  DisplayFrameScope displayFrame;
   if (photoIndex < 0 || photoIndex >= photoCount) return;
   readPhotoMetadata(photoFiles[photoIndex].c_str());
   if (!photoMetaHasDate && !photoMetaHasGPS) return;
@@ -1124,6 +1185,7 @@ void drawPhotoMetadata(int photoIndex, int regionX, int regionWidth) {
 
 // Display the selected slideshow state.
 void showPhoto(int index) {
+  DisplayFrameScope displayFrame;
   if (slideCount == 0) {
     lcd.fillScreen(black);
     lcd.setTextColor(white);
@@ -1216,11 +1278,12 @@ void showPhoto(int index) {
 
 void applyBrightness(int value) {
   backlightBrightness=constrain(value,0,255);
-  ledcWrite(BACKLIGHT_PWM_CHANNEL,backlightBrightness);
+  ledcWrite(TFT_BL,backlightBrightness);
   framePreferences.putUChar("brightness",(uint8_t)backlightBrightness);
 }
 
 void returnToSlideshow() {
+  DisplayFrameScope displayFrame;
   if(frameScreen!=SCREEN_SLIDESHOW) lastSlideChange += millis()-screenOpenedAt;
   frameScreen=SCREEN_SLIDESHOW;
   // Restore the unmodified photo underneath the temporary menu overlay.
@@ -1238,6 +1301,7 @@ void returnToSlideshow() {
 }
 
 void drawMainMenu() {
+  DisplayFrameScope displayFrame;
   lcd.fillRoundRect(105,105,590,275,18,lcd.color565(24,29,34));
   lcd.drawRoundRect(105,105,590,275,18,white);
   lcd.setTextColor(white); lcd.setTextSize(3);
@@ -1257,6 +1321,7 @@ void drawMainMenu() {
 }
 
 void drawPhotoGallery() {
+  DisplayFrameScope displayFrame;
   lcd.fillScreen(black); lcd.setTextColor(white); lcd.setTextSize(3);
   lcd.drawString("PHOTOS",300,20); lcd.setTextSize(1); lcd.drawString("< BACK",25,35);
   lcd.drawFastHLine(25,75,750,gray);
@@ -1278,6 +1343,7 @@ void drawPhotoGallery() {
 }
 
 void drawGalleryPreview(int photoIndex) {
+  DisplayFrameScope displayFrame;
   if(photoIndex<0||photoIndex>=photoCount){frameScreen=SCREEN_PHOTOS;drawPhotoGallery();return;}
   if(!nextSlideBuffer&&!allocateSlideBuffers()){
     lcd.fillScreen(black);lcd.setTextColor(white);lcd.drawString("Not enough memory to preview.",200,220);return;
@@ -1298,6 +1364,7 @@ void drawGalleryPreview(int photoIndex) {
 }
 
 void drawBrightnessSettings() {
+  DisplayFrameScope displayFrame;
   lcd.fillScreen(lcd.color565(18,22,27));lcd.setTextColor(white);lcd.setTextSize(3);
   lcd.drawString("DISPLAY SETTINGS",205,35);lcd.setTextSize(2);lcd.drawString("< BACK",25,45);
   lcd.drawString("BACKLIGHT BRIGHTNESS",235,155);
@@ -1372,14 +1439,20 @@ void setup() {
     }
   }
 
-  ledcSetup(BACKLIGHT_PWM_CHANNEL, 5000, 8);
-  ledcAttachPin(TFT_BL, BACKLIGHT_PWM_CHANNEL);
+  if (!ledcAttach(TFT_BL, 5000, 8)) Serial.println("Backlight PWM attach failed.");
   framePreferences.begin("photo-frame", false);
   backlightBrightness=framePreferences.getUChar("brightness",220);
-  ledcWrite(BACKLIGHT_PWM_CHANNEL,backlightBrightness);
+  ledcWrite(TFT_BL,backlightBrightness);
 
   lcd.setRotation(0);
-  lcd.fillScreen(0);
+  if (!initializeDisplayFrameBuffers()) {
+    Serial.println("VSYNC RGB framebuffer initialization failed.");
+    while (true) delay(1000);
+  }
+  {
+    DisplayFrameScope displayFrame;
+    lcd.fillScreen(0);
+  }
 
   Serial.println("Display initialized");
 
@@ -1435,6 +1508,7 @@ if (wifiConnected && sdCardReady) {
   if (slideCount > 0) {
   showPhoto(0);
 } else {
+  DisplayFrameScope displayFrame;
   lcd.fillScreen(black);
   lcd.setTextColor(white);
   lcd.setTextSize(3);
@@ -1483,6 +1557,7 @@ void loop() {
         showPhoto(currentPhoto);
       }
     } else {
+      DisplayFrameScope displayFrame;
       lcd.fillScreen(black);
       lcd.setTextColor(white);
       lcd.setTextSize(3);
