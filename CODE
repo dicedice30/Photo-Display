@@ -472,6 +472,10 @@ int photoNumber = 1;
 #define MAX_PHOTOS 100
 
 String photoFiles[MAX_PHOTOS];
+String photoMetaDateCache[MAX_PHOTOS];
+String photoMetaCoordinatesCache[MAX_PHOTOS];
+bool photoMetaHasDateCache[MAX_PHOTOS] = {};
+bool photoMetaHasGPSCache[MAX_PHOTOS] = {};
 
 int photoCount = 0;
 int currentPhoto = 0; // Current slideshow-state index
@@ -1246,6 +1250,7 @@ bool readJpegDimensions(const char* path, int &width, int &height) {
 
 
 void buildSlideSequence();
+void readPhotoMetadata(const char *path);
 
 // Find every JPEG inside /photos
 void scanPhotos() {
@@ -1285,6 +1290,16 @@ void scanPhotos() {
   }
 
   folder.close();
+
+  // Parse EXIF once per library scan. Slide transitions then use cached
+  // metadata instead of reopening and parsing each JPEG on every display.
+  for (int i = 0; i < photoCount; ++i) {
+    readPhotoMetadata(photoFiles[i].c_str());
+    photoMetaDateCache[i] = photoMetaDateTime;
+    photoMetaCoordinatesCache[i] = photoMetaCoordinates;
+    photoMetaHasDateCache[i] = photoMetaHasDate;
+    photoMetaHasGPSCache[i] = photoMetaHasGPS;
+  }
 
   Serial.printf("Total photos found: %d\n", photoCount);
   buildSlideSequence();
@@ -1371,14 +1386,7 @@ void drawPhotoControls() {
     lcd.pushImage(0, 420, SCREEN_WIDTH, 60,
                   currentSlideBuffer + (size_t)420 * SCREEN_WIDTH);
     if (currentPhoto >= 0 && currentPhoto < slideCount) {
-      if (slideIsLandscape[currentPhoto]) {
-        drawPhotoMetadata(slideLeft[currentPhoto], 0, SCREEN_WIDTH);
-      } else if (slideRight[currentPhoto] >= 0) {
-        drawPhotoMetadata(slideLeft[currentPhoto], 0, SCREEN_WIDTH / 2);
-        drawPhotoMetadata(slideRight[currentPhoto], SCREEN_WIDTH / 2, SCREEN_WIDTH / 2);
-      } else {
-        drawPhotoMetadata(slideLeft[currentPhoto], 0, SCREEN_WIDTH);
-      }
+      drawSlideMetadata(currentPhoto);
     }
   }
 
@@ -1815,33 +1823,43 @@ void readPhotoMetadata(const char *path) {
 }
 
 void drawPhotoMetadata(int photoIndex, int regionX, int regionWidth) {
-  DisplayFrameScope displayFrame;
   if (photoIndex < 0 || photoIndex >= photoCount) return;
-  readPhotoMetadata(photoFiles[photoIndex].c_str());
-  if (!photoMetaHasDate && !photoMetaHasGPS) return;
-
+  if (!photoMetaHasDateCache[photoIndex] && !photoMetaHasGPSCache[photoIndex]) return;
   String line;
-  if (photoMetaHasDate) {
-    // EXIF format: YYYY:MM:DD HH:MM:SS
-    line = photoMetaDateTime.substring(0, 4) + "-" +
-           photoMetaDateTime.substring(5, 7) + "-" +
-           photoMetaDateTime.substring(8, 10) + "  " +
-           photoMetaDateTime.substring(11, 16);
+  if (photoMetaHasDateCache[photoIndex]) {
+    const String &date = photoMetaDateCache[photoIndex];
+    line = date.substring(0, 4) + "-" + date.substring(5, 7) + "-" +
+           date.substring(8, 10) + "  " + date.substring(11, 16);
   }
-  if (photoMetaHasGPS) {
+  if (photoMetaHasGPSCache[photoIndex]) {
     if (line.length()) line += "  |  ";
-    line += photoMetaCoordinates;
+    line += photoMetaCoordinatesCache[photoIndex];
   }
-
   setUIFont(1);
   lcd.setTextDatum(TL_DATUM);
-  int x = regionX + 12;
-  int y = 466;
+  const int x = regionX + 12, y = 466;
   lcd.setTextColor(TFT_BLACK);
   lcd.drawString(line, x + 1, y + 1);
   lcd.setTextColor(TFT_WHITE);
   lcd.drawString(line, x, y);
   lcd.setTextDatum(TL_DATUM);
+}
+
+void drawSlideMetadata(int slideIndex) {
+  if (slideIndex < 0 || slideIndex >= slideCount) return;
+  const int left = slideLeft[slideIndex], right = slideRight[slideIndex];
+  if (left < 0 || left >= photoCount) return;
+  const bool leftHas = photoMetaHasDateCache[left] || photoMetaHasGPSCache[left];
+  const bool rightHas = right >= 0 && right < photoCount &&
+                        (photoMetaHasDateCache[right] || photoMetaHasGPSCache[right]);
+  if (!leftHas && !rightHas) return;
+  DisplayFrameScope frame;
+  if (slideIsLandscape[slideIndex] || right < 0)
+    drawPhotoMetadata(left, 0, SCREEN_WIDTH);
+  else {
+    drawPhotoMetadata(left, 0, SCREEN_WIDTH / 2);
+    drawPhotoMetadata(right, SCREEN_WIDTH / 2, SCREEN_WIDTH / 2);
+  }
 }
 
 // Display the selected slideshow state.
@@ -1871,14 +1889,7 @@ void showPhoto(int index, bool showLoader = false) {
     } else {
       directSuccess = drawPhotoInRegion(slideLeft[index], 0, SCREEN_WIDTH);
     }
-    if (slideIsLandscape[index]) {
-      drawPhotoMetadata(slideLeft[index], 0, SCREEN_WIDTH);
-    } else if (slideRight[index] >= 0) {
-      drawPhotoMetadata(slideLeft[index], 0, SCREEN_WIDTH / 2);
-      drawPhotoMetadata(slideRight[index], SCREEN_WIDTH / 2, SCREEN_WIDTH / 2);
-    } else {
-      drawPhotoMetadata(slideLeft[index], 0, SCREEN_WIDTH);
-    }
+    drawSlideMetadata(index);
     drawPhotoControls();
     lastSlideChange = millis();
     return;
@@ -1923,14 +1934,7 @@ void showPhoto(int index, bool showLoader = false) {
 
     // Metadata is drawn over the completed frame. Portraits each get their
     // own date/GPS line; no network lookup or location service is used.
-    if (slideIsLandscape[index]) {
-      drawPhotoMetadata(slideLeft[index], 0, SCREEN_WIDTH);
-    } else if (slideRight[index] >= 0) {
-      drawPhotoMetadata(slideLeft[index], 0, SCREEN_WIDTH / 2);
-      drawPhotoMetadata(slideRight[index], SCREEN_WIDTH / 2, SCREEN_WIDTH / 2);
-    } else {
-      drawPhotoMetadata(slideLeft[index], 0, SCREEN_WIDTH);
-    }
+    drawSlideMetadata(index);
   } else {
     Serial.println("New slide failed to decode; keeping previous slide visible.");
   }
