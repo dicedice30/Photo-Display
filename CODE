@@ -510,94 +510,247 @@ void handleTouch(int x, int y) {
 void handleRoot() {
   String html = R"rawliteral(
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
+  <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>My Digital Photo Frame</title>
+  <meta name="theme-color" content="#102d24">
+  <title>Frame Studio</title>
   <style>
-    body {
-      font-family: Arial, sans-serif;
-      background: #f2f0eb;
-      color: #26352d;
-      text-align: center;
-      padding: 25px 15px;
-    }
-    .container {
-      max-width: 500px;
-      margin: auto;
-      background: white;
-      padding: 25px;
-      border-radius: 14px;
-      box-shadow: 0 3px 15px #0002;
-    }
-    h1 { margin-bottom: 8px; }
-    p { color: #666; }
-    input { margin: 20px 0; max-width: 100%; }
-    button {
-      background: #154734;
-      color: white;
-      border: none;
-      padding: 14px 25px;
-      border-radius: 8px;
-      font-size: 16px;
-      cursor: pointer;
-    }
-    button:hover { background: #24664b; }
-    #status { margin-top: 20px; }
+    :root { color-scheme: light; --forest:#173f32; --green:#2e7657; --cream:#f5f2e9; --ink:#1e3029; --muted:#748078; }
+    * { box-sizing:border-box; }
+    body { margin:0; min-height:100vh; padding:34px 18px 50px; font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; color:var(--ink); background:radial-gradient(ellipse at 15% 0%,#e2eadc 0,transparent 42%),linear-gradient(145deg,#f7f5ef,#e9eee7); }
+    .shell { max-width:900px; margin:0 auto; }
+    header { display:flex; align-items:center; justify-content:space-between; gap:16px; margin-bottom:28px; }
+    .brand { display:flex; align-items:center; gap:12px; }
+    .mark { width:44px; height:44px; display:grid; place-items:center; border-radius:14px; color:#fff; background:var(--forest); box-shadow:0 8px 22px #173f322b; font-size:22px; }
+    .brand-name { font-size:15px; font-weight:800; letter-spacing:.08em; text-transform:uppercase; }
+    .brand-sub { margin-top:3px; color:var(--muted); font-size:12px; }
+    .status-pill { display:flex; align-items:center; gap:8px; padding:9px 13px; border:1px solid #d8e3d8; border-radius:99px; background:#ffffffb8; color:#42624e; font-size:12px; font-weight:700; }
+    .dot { width:8px; height:8px; border-radius:50%; background:#43a66d; box-shadow:0 0 0 4px #43a66d20; }
+    .hero { margin-bottom:22px; }
+    .eyebrow { color:var(--green); font-size:11px; font-weight:800; letter-spacing:.16em; text-transform:uppercase; }
+    h1 { margin:9px 0 8px; font-size:clamp(30px,6vw,46px); line-height:1.04; letter-spacing:-.045em; }
+    .intro { max-width:590px; margin:0; color:#68766e; font-size:15px; line-height:1.65; }
+    .panel { overflow:hidden; border:1px solid #e2e6de; border-radius:24px; background:#fff; box-shadow:0 18px 55px #1c39220d,0 3px 10px #1c392208; }
+    .panel-top { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:22px 24px 16px; }
+    h2 { margin:0; font-size:17px; letter-spacing:-.02em; }
+    .hint { color:var(--muted); font-size:12px; }
+    .drop { margin:0 20px; padding:34px 18px; text-align:center; border:1.5px dashed #b9cbbd; border-radius:18px; background:linear-gradient(145deg,#f8fbf7,#f1f6f0); transition:.18s ease; cursor:pointer; }
+    .drop.drag { border-color:var(--green); background:#e9f4eb; transform:scale(.995); }
+    .upload-icon { width:52px; height:52px; display:grid; place-items:center; margin:0 auto 13px; border-radius:17px; background:#e0eee2; color:var(--forest); font-size:25px; }
+    .drop strong { display:block; font-size:15px; }
+    .drop p { margin:7px 0 0; color:var(--muted); font-size:12px; }
+    .browse { display:inline-block; margin-top:17px; padding:10px 17px; border-radius:10px; background:var(--forest); color:#fff; font-size:12px; font-weight:750; }
+    #photos { display:none; }
+    .queue-head { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:22px 24px 10px; }
+    .count { color:var(--muted); font-size:12px; }
+    .queue { display:grid; gap:9px; padding:0 20px 18px; }
+    .empty { padding:16px 4px 4px; color:#98a29b; text-align:center; font-size:12px; }
+    .file { display:flex; align-items:center; gap:12px; padding:10px; border:1px solid #edf0eb; border-radius:13px; background:#fcfdfb; }
+    .thumb { width:48px; height:48px; flex:0 0 48px; object-fit:cover; border-radius:9px; background:#e8ece7; }
+    .file-info { min-width:0; flex:1; text-align:left; }
+    .file-name { overflow:hidden; color:#34443b; font-size:12px; font-weight:700; text-overflow:ellipsis; white-space:nowrap; }
+    .file-size { margin-top:4px; color:#89948c; font-size:11px; }
+    .file-state { color:#748078; font-size:11px; white-space:nowrap; }
+    .file-state.done { color:#258052; font-weight:750; }
+    .file-state.error { color:#b7473c; font-weight:750; }
+    .actions { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:0 24px 22px; }
+    .secondary { border:0; background:transparent; color:#758078; font:inherit; font-size:12px; cursor:pointer; }
+    .primary { min-width:170px; padding:13px 19px; border:0; border-radius:12px; background:var(--forest); color:white; font:inherit; font-size:13px; font-weight:800; cursor:pointer; box-shadow:0 7px 16px #173f3226; transition:.15s ease; }
+    .primary:hover { background:#245b45; transform:translateY(-1px); }
+    .primary:disabled { opacity:.45; cursor:not-allowed; transform:none; }
+    .progress-wrap { display:none; padding:0 24px 22px; }
+    .progress-meta { display:flex; justify-content:space-between; gap:10px; margin-bottom:8px; color:#68766e; font-size:11px; }
+    .track { height:8px; overflow:hidden; border-radius:99px; background:#e9eee8; }
+    .bar { width:0; height:100%; border-radius:99px; background:linear-gradient(90deg,#2e7657,#78b88b); transition:width .12s linear; }
+    .notice { display:none; margin:0 20px 20px; padding:12px 14px; border-radius:11px; background:#edf6ef; color:#286344; font-size:12px; line-height:1.5; }
+    .notice.error { background:#fff0ed; color:#a43e32; }
+    footer { margin-top:17px; color:#89948c; text-align:center; font-size:11px; }
+    @media(max-width:560px) { body{padding:22px 12px 35px} header{margin-bottom:24px} .status-pill{font-size:0;padding:10px} .status-pill .dot{margin:0} .panel-top{padding:19px 18px 14px} .drop{margin:0 12px;padding:28px 12px} .queue-head{padding:19px 18px 10px} .queue{padding:0 12px 16px} .actions{padding:0 16px 18px;flex-direction:column-reverse;align-items:stretch} .primary{width:100%} .progress-wrap{padding:0 18px 18px} }
   </style>
 </head>
 <body>
-  <div class="container">
-    <h1>My Digital Photo Frame</h1>
-    <p>Upload pictures directly to your photo frame.</p>
+  <main class="shell">
+    <header>
+      <div class="brand">
+        <div class="mark">▣</div>
+        <div><div class="brand-name">Frame Studio</div><div class="brand-sub">Your memories, on display.</div></div>
+      </div>
+      <div class="status-pill"><span class="dot"></span> Frame connected</div>
+    </header>
+    <section class="hero">
+      <div class="eyebrow">Photo frame companion</div>
+      <h1>A little more<br>life on your wall.</h1>
+      <p class="intro">Add your favorite moments to the frame. Drop in a batch of photos and we'll send them straight to your slideshow.</p>
+    </section>
+    <section class="panel">
+      <div class="panel-top"><h2>Add photos</h2><span class="hint">JPG, JPEG or PNG</span></div>
+      <div class="drop" id="drop">
+        <div class="upload-icon">↑</div>
+        <strong>Drag your photos here</strong>
+        <p>or choose images from your device</p>
+        <span class="browse">Choose photos</span>
+        <input id="photos" type="file" accept=".jpg,.jpeg,.png,image/jpeg,image/png" multiple>
+      </div>
+      <div class="queue-head"><h2>Upload queue</h2><span class="count" id="count">0 photos selected</span></div>
+      <div class="queue" id="queue"><div class="empty">Your selected photos will appear here.</div></div>
+      <div class="progress-wrap" id="progressWrap">
+        <div class="progress-meta"><span id="progressLabel">Preparing upload…</span><strong id="progressPct">0%</strong></div>
+        <div class="track"><div class="bar" id="bar"></div></div>
+      </div>
+      <div class="notice" id="notice" role="status"></div>
+      <div class="actions">
+        <button class="secondary" id="clear" type="button">Clear selection</button>
+        <button class="primary" id="upload" type="button" disabled>Upload photos&nbsp; →</button>
+      </div>
+    </section>
+    <footer>Connected on your home Wi-Fi · Photos are saved to your frame's SD card</footer>
+  </main>
+<script>
+(() => {
+  const picker = document.getElementById("photos");
+  const drop = document.getElementById("drop");
+  const queue = document.getElementById("queue");
+  const count = document.getElementById("count");
+  const uploadBtn = document.getElementById("upload");
+  const clearBtn = document.getElementById("clear");
+  const notice = document.getElementById("notice");
+  const progressWrap = document.getElementById("progressWrap");
+  const progressLabel = document.getElementById("progressLabel");
+  const progressPct = document.getElementById("progressPct");
+  const bar = document.getElementById("bar");
+  let files = [];
+  let busy = false;
 
-    <form id="uploadForm">
-      <input type="file" id="photos" name="photos"
-        accept=".jpg,.jpeg,.png" multiple required>
-      <br>
-      <button type="submit">Upload Photos</button>
-    </form>
+  const formatSize = n => n < 1048576 ? (n/1024).toFixed(0)+" KB" : (n/1048576).toFixed(1)+" MB";
+  const valid = f => /\.(jpe?g|png)$/i.test(f.name);
+  function setNotice(message, isError=false) {
+    notice.textContent = message;
+    notice.className = "notice" + (isError ? " error" : "");
+    notice.style.display = "block";
+  }
+  function render() {
+    count.textContent = files.length + (files.length === 1 ? " photo selected" : " photos selected");
+    uploadBtn.disabled = busy || files.length === 0;
+    clearBtn.disabled = busy || files.length === 0;
+    queue.replaceChildren();
+    if (!files.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = "Your selected photos will appear here.";
+      queue.appendChild(empty);
+      return;
+    }
+    files.forEach((file, index) => {
+      const row = document.createElement("div");
+      row.className = "file";
+      const img = document.createElement("img");
+      img.className = "thumb";
+      img.alt = "";
+      img.src = URL.createObjectURL(file);
+      const info = document.createElement("div");
+      info.className = "file-info";
+      const name = document.createElement("div");
+      name.className = "file-name";
+      name.textContent = file.name;
+      const size = document.createElement("div");
+      size.className = "file-size";
+      size.textContent = formatSize(file.size);
+      const state = document.createElement("div");
+      state.className = "file-state";
+      state.id = "state-" + index;
+      state.textContent = "Ready";
+      info.append(name, size);
+      row.append(img, info, state);
+      queue.appendChild(row);
+    });
+  }
+  function addFiles(list) {
+    const incoming = Array.from(list);
+    const accepted = incoming.filter(valid);
+    const rejected = incoming.length - accepted.length;
+    const seen = new Set(files.map(f => f.name + "|" + f.size + "|" + f.lastModified));
+    accepted.forEach(f => {
+      const key = f.name + "|" + f.size + "|" + f.lastModified;
+      if (!seen.has(key)) { files.push(f); seen.add(key); }
+    });
+    render();
+    if (rejected) setNotice(rejected + " file(s) skipped. Please choose JPG, JPEG or PNG images.", true);
+    else notice.style.display = "none";
+  }
+  drop.addEventListener("click", e => { if (e.target !== picker) picker.click(); });
+  picker.addEventListener("change", () => { addFiles(picker.files); picker.value = ""; });
+  ["dragenter","dragover"].forEach(type => drop.addEventListener(type, e => { e.preventDefault(); drop.classList.add("drag"); }));
+  ["dragleave","drop"].forEach(type => drop.addEventListener(type, e => { e.preventDefault(); drop.classList.remove("drag"); }));
+  drop.addEventListener("drop", e => addFiles(e.dataTransfer.files));
+  clearBtn.addEventListener("click", () => { if (!busy) { files = []; render(); notice.style.display="none"; progressWrap.style.display="none"; } });
 
-    <div id="status"></div>
-  </div>
-
-  <script>
-    document.getElementById("uploadForm").addEventListener("submit",
-      async function(e) {
-        e.preventDefault();
-
-        const files = document.getElementById("photos").files;
-        const status = document.getElementById("status");
-
-        if (!files.length) return;
-
-        for (let i = 0; i < files.length; i++) {
-          status.innerHTML = "Uploading " + (i + 1) +
-            " of " + files.length + ": " + files[i].name;
-
-          const data = new FormData();
-          data.append("photos", files[i], files[i].name);
-
-          try {
-            const response = await fetch("/upload", {
-              method: "POST",
-              body: data
-            });
-
-            const result = await response.text();
-
-            if (!response.ok) throw new Error(result);
-
-            status.innerHTML += " — Complete";
-          } catch (error) {
-            status.innerHTML = "Upload failed: " + error.message;
-            return;
-          }
-        }
-
-        status.innerHTML = "All photos uploaded successfully!";
-      });
-  </script>
+  uploadBtn.addEventListener("click", async () => {
+    if (busy || !files.length) return;
+    busy = true;
+    uploadBtn.disabled = true;
+    clearBtn.disabled = true;
+    progressWrap.style.display = "block";
+    notice.style.display = "none";
+    const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+    let completedBytes = 0;
+    let successes = 0;
+    let failures = 0;
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      const state = document.getElementById("state-" + i);
+      state.textContent = "Uploading";
+      progressLabel.textContent = "Uploading " + (i+1) + " of " + files.length + " · " + file.name;
+      try {
+        const data = new FormData();
+        data.append("photos", file, file.name);
+        await new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open("POST", "/upload");
+          xhr.upload.onprogress = event => {
+            if (event.lengthComputable) {
+              const overall = Math.min(100, Math.round(((completedBytes + event.loaded) / totalBytes) * 100));
+              bar.style.width = overall + "%";
+              progressPct.textContent = overall + "%";
+            }
+          };
+          xhr.onload = () => xhr.status >= 200 && xhr.status < 300 ? resolve() : reject(new Error("HTTP " + xhr.status));
+          xhr.onerror = () => reject(new Error("Network connection interrupted"));
+          xhr.onabort = () => reject(new Error("Upload cancelled"));
+          xhr.send(data);
+        });
+        completedBytes += file.size;
+        successes++;
+        state.textContent = "Uploaded";
+        state.className = "file-state done";
+      } catch (err) {
+        failures++;
+        state.textContent = "Failed";
+        state.className = "file-state error";
+      }
+      const overall = Math.min(100, Math.round(((completedBytes) / totalBytes) * 100));
+      bar.style.width = overall + "%";
+      progressPct.textContent = overall + "%";
+    }
+    busy = false;
+    uploadBtn.disabled = true;
+    clearBtn.disabled = false;
+    progressLabel.textContent = "Upload finished";
+    if (failures === 0) {
+      setNotice(successes + " photo(s) uploaded successfully. Your frame will refresh its photo library shortly.");
+      files = [];
+      render();
+      uploadBtn.disabled = true;
+    } else {
+      setNotice(successes + " uploaded · " + failures + " failed. You can retry the failed photos by selecting them again.", true);
+      uploadBtn.textContent = "Upload photos again →";
+      uploadBtn.disabled = false;
+    }
+  });
+  render();
+})();
+</script>
 </body>
 </html>
 )rawliteral";
@@ -606,6 +759,7 @@ void handleRoot() {
 }
 
 //WEBSITE
+
 void handleFileUpload() {
   HTTPUpload& upload = server.upload();
 
