@@ -134,12 +134,17 @@ uint16_t displayColor565(uint8_t r, uint8_t g, uint8_t b) {
   return (uint16_t)((rgb565 << 8) | (rgb565 >> 8));
 }
 
-// Use LovyanGFX's built-in sans-serif bitmap font. The existing screen
-// coordinates were designed around compact bitmap text, not large point fonts.
-void setUIFont(uint8_t size, bool bold = false) {
-  (void)bold;
-  lcd.setFont(&fonts::Font0);
-  lcd.setTextSize(size < 1 ? 1 : (size > 3 ? 3 : size));
+// Use LovyanGFX's built-in FreeSans Bold typeface throughout the interface.
+// FreeSans is a clean Helvetica-style sans serif; the bold variants are built
+// into LovyanGFX, so no extra font files or flash assets are required.
+void setUIFont(uint8_t size, bool bold = true) {
+  (void)bold; // The photo-frame UI intentionally uses bold text everywhere.
+  switch (size) {
+    case 1: lcd.setFont(&fonts::FreeSansBold9pt7b); break;
+    case 2: lcd.setFont(&fonts::FreeSansBold12pt7b); break;
+    default: lcd.setFont(&fonts::FreeSansBold18pt7b); break;
+  }
+  lcd.setTextSize(1);
 }
 
 uint8_t *displayFrameBuffers[2] = { nullptr, nullptr };
@@ -1903,7 +1908,7 @@ void drawMainMenu() {
     lcd.fillRoundRect(x,192,200,9,4,gold);
     lcd.fillCircle(x+100,242,29,forest);
     lcd.setTextColor(displayColor565(255,248,230)); setUIFont(1,true);
-    lcd.drawString(marks[i],x+100-(strlen(marks[i])*6)/2,235);
+    lcd.drawString(marks[i],x+100-lcd.textWidth(marks[i])/2,235);
     lcd.setTextColor(forest); setUIFont(2,true);
     lcd.drawString(titles[i],x+18,285);
     lcd.setTextColor(muted); setUIFont(1);
@@ -2147,7 +2152,7 @@ void drawWifiKeyboard() {
     lcd.fillRoundRect(bx[i],375,bw[i],58,9,fills[i]);
     lcd.drawRoundRect(bx[i],375,bw[i],58,9,gold);
     lcd.setTextColor(i==2?ink:ivory); setUIFont(1,true);
-    int tx=bx[i]+(bw[i]-(int)strlen(labels[i])*6)/2;
+    int tx=bx[i]+(bw[i]-lcd.textWidth(labels[i]))/2;
     lcd.drawString(labels[i],tx,396);
   }
 }
