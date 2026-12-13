@@ -1818,8 +1818,11 @@ void showPhoto(int index, bool showLoader = false) {
     return;
   }
 
-  // Only show the loader for photo changes explicitly requested by touch.
-  if (showLoader) beginPuppyLoader();
+  // Show the loading indicator for every slideshow change, including
+  // automatic advances. Touch input remains intentionally ignored while the
+  // current frame is being decoded so it cannot interrupt or queue transitions.
+  (void)showLoader;
+  beginPuppyLoader();
   const size_t frameBytes = (size_t)SCREEN_WIDTH * PHOTO_AREA_HEIGHT * sizeof(uint16_t);
   memset(nextSlideBuffer, 0, frameBytes);
   bool success = true;
@@ -1834,7 +1837,7 @@ void showPhoto(int index, bool showLoader = false) {
     success = drawPhotoInRegion(slideLeft[index], 0, SCREEN_WIDTH);
   }
 
-  if (showLoader) endPuppyLoader(!success);
+  endPuppyLoader(!success);
 
   if (success) {
     {
