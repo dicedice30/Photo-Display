@@ -7,7 +7,7 @@
 #include <SD.h>
 #include <WiFi.h>
 #include <Preferences.h>
-#include <qrcode.h>
+#include "qrcode.h"
 
 #include <PCA9557.h>
 #include <LovyanGFX.hpp>
