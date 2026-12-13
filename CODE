@@ -453,17 +453,16 @@ void deleteSelectedPhoto();
 void applyBrightness(int value);
 
 void handleTouch(int x, int y) {
-  DisplayFrameScope displayFrame;
   Serial.printf("Touch: X=%d Y=%d\\n", x, y);
 
   if (frameScreen == SCREEN_SLIDESHOW) {
-    if (y >= 410 && y <= 480 && x >= 35 && x <= 255) {
+    if (y >= 415 && y <= 480 && x >= 75 && x <= 220) {
       if (slideCount > 0) showPhoto(currentPhoto > 0 ? currentPhoto - 1 : slideCount - 1);
-    } else if (y >= 410 && y <= 480 && x >= 290 && x <= 510) {
+    } else if (y >= 415 && y <= 480 && x >= 325 && x <= 475) {
       slideshowPaused = !slideshowPaused;
       lastSlideChange = millis();
       drawPhotoControls();
-    } else if (y >= 410 && y <= 480 && x >= 545 && x <= 765) {
+    } else if (y >= 415 && y <= 480 && x >= 580 && x <= 725) {
       if (slideCount > 0) showPhoto((currentPhoto + 1) % slideCount);
     } else {
       frameScreen = SCREEN_MENU;
@@ -503,13 +502,16 @@ void handleTouch(int x, int y) {
     if (y < 70 && x < 160) { frameScreen=SCREEN_PHOTOS; drawPhotoGallery(); }
     else if (y >= 395 && x >= 470) {
       frameScreen=SCREEN_DELETE_CONFIRM;
-      lcd.fillRoundRect(150,145,500,190,16,lcd.color565(35,35,35));
-      lcd.drawRoundRect(150,145,500,190,16,white);
-      lcd.setTextColor(white); lcd.setTextSize(2);
-      lcd.drawString("DELETE THIS PHOTO?",265,185);
-      lcd.fillRoundRect(205,250,160,55,10,green);
-      lcd.fillRoundRect(435,250,160,55,10,blue);
-      lcd.drawString("DELETE",245,267); lcd.drawString("CANCEL",475,267);
+      {
+        DisplayFrameScope displayFrame;
+        lcd.fillRoundRect(150,145,500,190,16,lcd.color565(35,35,35));
+        lcd.drawRoundRect(150,145,500,190,16,white);
+        lcd.setTextColor(white); lcd.setTextSize(2);
+        lcd.drawString("DELETE THIS PHOTO?",265,185);
+        lcd.fillRoundRect(205,250,160,55,10,green);
+        lcd.fillRoundRect(435,250,160,55,10,blue);
+        lcd.drawString("DELETE",245,267); lcd.drawString("CANCEL",475,267);
+      }
     } else if (y >= 395 && x < 330) { frameScreen=SCREEN_PHOTOS; drawPhotoGallery(); }
     return;
   }
@@ -1047,31 +1049,51 @@ void scanPhotos() {
 // the controls visually quiet over the photograph (approximately 80% transparent).
 void drawPhotoControls() {
   DisplayFrameScope displayFrame;
-  const uint16_t controlColor = lcd.color565(51, 51, 51);
-  const int centerY = 450;
 
-  // Previous: vertical bar + left-facing outline triangle.
-  lcd.drawFastVLine(125, centerY - 12, 24, controlColor);
-  lcd.drawLine(155, centerY - 14, 135, centerY, controlColor);
-  lcd.drawLine(135, centerY, 155, centerY + 14, controlColor);
-  lcd.drawLine(155, centerY + 14, 155, centerY - 14, controlColor);
-
-  // Play / pause: two slim bars while playing, a simple outline triangle
-  // while paused. No button fill, border, or colored background.
-  if (slideshowPaused) {
-    lcd.drawLine(390, centerY - 15, 390, centerY + 15, controlColor);
-    lcd.drawLine(390, centerY - 15, 415, centerY, controlColor);
-    lcd.drawLine(415, centerY, 390, centerY + 15, controlColor);
-  } else {
-    lcd.drawFastVLine(393, centerY - 14, 28, controlColor);
-    lcd.drawFastVLine(407, centerY - 14, 28, controlColor);
+  // Restore the control strip before redrawing so the play/pause symbol
+  // never leaves remnants of its previous state on top of the photograph.
+  if (slideBufferReady && currentSlideBuffer) {
+    lcd.pushImage(0, 420, SCREEN_WIDTH, 60,
+                  currentSlideBuffer + (size_t)420 * SCREEN_WIDTH);
+    if (currentPhoto >= 0 && currentPhoto < slideCount) {
+      if (slideIsLandscape[currentPhoto]) {
+        drawPhotoMetadata(slideLeft[currentPhoto], 0, SCREEN_WIDTH);
+      } else if (slideRight[currentPhoto] >= 0) {
+        drawPhotoMetadata(slideLeft[currentPhoto], 0, SCREEN_WIDTH / 2);
+        drawPhotoMetadata(slideRight[currentPhoto], SCREEN_WIDTH / 2, SCREEN_WIDTH / 2);
+      } else {
+        drawPhotoMetadata(slideLeft[currentPhoto], 0, SCREEN_WIDTH);
+      }
+    }
   }
 
-  // Next: right-facing outline triangle + vertical bar.
-  lcd.drawLine(645, centerY - 14, 665, centerY, controlColor);
-  lcd.drawLine(665, centerY, 645, centerY + 14, controlColor);
-  lcd.drawLine(645, centerY + 14, 645, centerY - 14, controlColor);
-  lcd.drawFastVLine(675, centerY - 12, 24, controlColor);
+  // High-contrast white controls with a dark outline for visibility on photos.
+  const uint16_t controlColor = lcd.color565(248, 248, 248);
+  const uint16_t shadowColor = lcd.color565(25, 25, 25);
+  const int centerY = 450;
+
+  // Previous: bar + filled left-facing triangle.
+  lcd.fillRect(116, 436, 5, 28, shadowColor);
+  lcd.fillTriangle(153, 434, 153, 466, 128, 450, shadowColor);
+  lcd.fillRect(118, 437, 3, 26, controlColor);
+  lcd.fillTriangle(150, 436, 150, 464, 128, 450, controlColor);
+
+  // Paused = right-facing play triangle; playing = two pause bars.
+  if (slideshowPaused) {
+    lcd.fillTriangle(391, 433, 391, 467, 420, 450, shadowColor);
+    lcd.fillTriangle(394, 436, 394, 464, 416, 450, controlColor);
+  } else {
+    lcd.fillRect(388, 434, 9, 32, shadowColor);
+    lcd.fillRect(405, 434, 9, 32, shadowColor);
+    lcd.fillRect(390, 436, 5, 28, controlColor);
+    lcd.fillRect(407, 436, 5, 28, controlColor);
+  }
+
+  // Next: filled right-facing triangle + bar.
+  lcd.fillTriangle(647, 434, 647, 466, 672, 450, shadowColor);
+  lcd.fillRect(679, 436, 5, 28, shadowColor);
+  lcd.fillTriangle(650, 436, 650, 464, 672, 450, controlColor);
+  lcd.fillRect(677, 437, 3, 26, controlColor);
 }
 
 
@@ -1928,15 +1950,8 @@ void loop() {
     }
   }
 
-  // Automatic slideshow
-  if (frameScreen == SCREEN_SLIDESHOW && !slideshowPaused &&
-      slideCount > 1 &&
-      millis() - lastSlideChange >= SLIDE_INTERVAL) {
-    int next = (currentPhoto + 1) % slideCount;
-    showPhoto(next);
-  }
-
-  // Touchscreen
+  // Read touch first so manual navigation always takes priority over
+  // an automatic slideshow advance on the same loop iteration.
   bool touched = touch_touched();
 
   if (touched && !fingerDown) {
@@ -1944,6 +1959,14 @@ void loop() {
     handleTouch(touch_last_x, touch_last_y);
   }
   if (!touched) fingerDown = false;
+
+  // Automatic slideshow
+  if (frameScreen == SCREEN_SLIDESHOW && !slideshowPaused &&
+      slideCount > 1 &&
+      millis() - lastSlideChange >= SLIDE_INTERVAL) {
+    int next = (currentPhoto + 1) % slideCount;
+    showPhoto(next);
+  }
 
   if (frameScreen == SCREEN_MENU && millis() - uiOpenedAt >= MENU_TIMEOUT) {
     returnToSlideshow();
