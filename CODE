@@ -553,12 +553,11 @@ void handleTouch(int x, int y) {
         wifiKeyboardSymbols=false;
         wifiKeyboardUppercase=true;
         drawWifiKeyboard();
+      } else if(y>=350 && y<=425 && x>=430 && wifiConnected && webServerStarted) {
+        frameScreen=SCREEN_WIFI_QR;
+        drawWifiQRCode();
+        return;
       } else if(y>=350 && y<=425) {
-        if (wifiConnected && webServerStarted) {
-          frameScreen=SCREEN_WIFI_QR;
-          drawWifiQRCode();
-          return;
-        }
         framePreferences.putString("wifi_ssid",wifiSSID);
         framePreferences.putString("wifi_pass",wifiPassword);
         wifiStatusMessage="Connecting...";
@@ -1760,8 +1759,13 @@ void drawWifiSettings() {
   lcd.setTextSize(1);
   lcd.drawString("The router assigns the frame an IP address automatically.",95,330);
 
-  lcd.fillRoundRect(250,365,300,58,10,green);
-  lcd.setTextSize(2); lcd.drawString(wifiConnected ? "SHOW WEBSITE QR" : "SAVE & CONNECT",285,383);
+  lcd.fillRoundRect(175,365,255,58,10,green);
+  lcd.setTextSize(2); lcd.drawString("SAVE & CONNECT",195,383);
+  if (wifiConnected && webServerStarted) {
+    lcd.fillRoundRect(455,365,245,58,10,blue);
+    lcd.drawRoundRect(455,365,245,58,10,white);
+    lcd.setTextSize(2); lcd.drawString("SHOW QR CODE",485,383);
+  }
   lcd.setTextSize(1);
   lcd.setTextColor(wifiConnected?green:lcd.color565(240,190,100));
   String status=wifiStatusMessage;
