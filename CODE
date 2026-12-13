@@ -358,8 +358,11 @@ void beginPuppyLoader() {
   // Animate independently while JPEGDEC fills the off-screen photo buffer.
   // A mutex serializes framebuffer presentation to prevent competing swaps.
   puppyAnimationRunning = true;
+  // JPEGDEC runs synchronously in Arduino's loop task on core 1.
+  // Run the wag animation on core 0 so decoding cannot starve its frame updates.
   if (xTaskCreatePinnedToCore(puppyAnimationTask, "puppyWag", 4096, nullptr,
-                              1, &puppyAnimationTaskHandle, 1) != pdPASS) {
+                              1, &puppyAnimationTaskHandle, 0) != pdPASS) {
+    Serial.println("Could not start Boxer loading animation task.");
     puppyAnimationRunning = false;
     puppyAnimationTaskHandle = nullptr;
   }
