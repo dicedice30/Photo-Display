@@ -295,11 +295,6 @@ static void drawHourglassCanvas(uint16_t *canvas, uint32_t elapsedMs) {
       loaderPixel(canvas, x, 156 + t, frameColor);
     }
   }
-  for (int y = 4; y < 156; ++y) {
-    loaderPixel(canvas, 39, y, frameColor);
-    loaderPixel(canvas, 40, y, frameColor);
-  }
-
   // Hourglass outline: tapered upper and lower chambers.
   loaderLine(canvas, 10, 8, 70, 8, frameColor, 3);
   loaderLine(canvas, 10, 8, 35, 77, frameColor, 2);
@@ -318,7 +313,7 @@ static void drawHourglassCanvas(uint16_t *canvas, uint32_t elapsedMs) {
     for (int x = left; x <= right; ++x) loaderPixel(canvas, x, y, sandColor);
   }
   const int lowerHeight = (int)(65.0f * transfer);
-  for (int y = 84; y < 84 + lowerHeight; ++y) {
+  for (int y = 152 - lowerHeight; y < 152; ++y) {
     const float t = (y - 83) / 69.0f;
     const int halfWidth = (int)(5 + 25 * t);
     for (int x = 40 - halfWidth; x <= 40 + halfWidth; ++x)
