@@ -248,9 +248,13 @@ bool allocateSlideBuffers() {
   return true;
 }
 
-// Touch-triggered hourglass loading animation based on the supplied Uiverse CSS.
+// Touch-triggered hourglass loading animation. Each animation frame is
+// rendered into the back framebuffer and presented at VSYNC; never write to
+// the live scanout/front framebuffer from the animation task.
 const int PUPPY_X = 320, PUPPY_Y = 160, PUPPY_W = 160, PUPPY_H = 160;
 uint16_t puppyLoaderBackground[PUPPY_W * PUPPY_H];
+uint16_t puppyLoaderFrame[PUPPY_W * PUPPY_H];
+uint16_t puppyHourglassCanvas[80 * 160];
 bool puppyLoaderBackgroundSaved = false;
 volatile bool puppyAnimationRunning = false;
 TaskHandle_t puppyAnimationTaskHandle = nullptr;
@@ -279,23 +283,18 @@ static void loaderLine(uint16_t *canvas, int x0, int y0, int x1, int y1,
 static void drawHourglassCanvas(uint16_t *canvas, uint32_t elapsedMs) {
   const uint16_t frameColor = displayColor565(103, 59, 20); // #673b14
   const uint16_t sandColor = displayColor565(248, 177, 59); // #f8b13b
-  const uint16_t clearColor = 0x0000;
-  for (int i = 0; i < 80 * 160; ++i) canvas[i] = clearColor;
+  for (int i = 0; i < 80 * 160; ++i) canvas[i] = 0;
 
-  // Two-second cycle: sand transfers, then the hourglass flips during the
-  // final 20 percent of the cycle (matching the supplied CSS keyframes).
   const uint32_t phase = elapsedMs % 2000U;
   const float transfer = phase < 200U ? 0.0f :
       phase < 1400U ? (phase - 200U) / 1200.0f : 1.0f;
 
-  // Outer frame and the narrow center separator.
   for (int x = 0; x < 80; ++x) {
     for (int t = 0; t < 4; ++t) {
       loaderPixel(canvas, x, t, frameColor);
       loaderPixel(canvas, x, 156 + t, frameColor);
     }
   }
-  // Hourglass outline: tapered upper and lower chambers.
   loaderLine(canvas, 10, 8, 70, 8, frameColor, 3);
   loaderLine(canvas, 10, 8, 35, 77, frameColor, 2);
   loaderLine(canvas, 70, 8, 45, 77, frameColor, 2);
@@ -304,7 +303,6 @@ static void drawHourglassCanvas(uint16_t *canvas, uint32_t elapsedMs) {
   loaderLine(canvas, 45, 83, 70, 152, frameColor, 2);
   loaderLine(canvas, 10, 152, 70, 152, frameColor, 3);
 
-  // Upper sand drains toward the neck; lower sand accumulates from it.
   const int upperLevel = 16 + (int)(55.0f * transfer);
   for (int y = upperLevel; y < 75; ++y) {
     const float t = (y - 8) / 69.0f;
@@ -319,55 +317,45 @@ static void drawHourglassCanvas(uint16_t *canvas, uint32_t elapsedMs) {
     for (int x = 40 - halfWidth; x <= 40 + halfWidth; ++x)
       loaderPixel(canvas, x, y, sandColor);
   }
-  // Falling stream of sand while the upper chamber is draining.
   if (phase >= 200U && phase < 1400U) {
     for (int y = 76; y <= 84; ++y)
       for (int x = 38; x <= 41; ++x) loaderPixel(canvas, x, y, sandColor);
   }
 }
 
-static void drawHourglassDirect(uint16_t *frame, uint32_t elapsedMs) {
-  if (!frame || !puppyLoaderBackgroundSaved) return;
-  for (int y = 0; y < PUPPY_H; ++y) {
-    uint16_t *dst = frame + (size_t)(PUPPY_Y + y) * SCREEN_WIDTH + PUPPY_X;
-    memcpy(dst, &puppyLoaderBackground[y * PUPPY_W],
-           PUPPY_W * sizeof(uint16_t));
-  }
+static void renderHourglassFrame(uint32_t elapsedMs) {
+  memcpy(puppyLoaderFrame, puppyLoaderBackground, sizeof(puppyLoaderFrame));
+  drawHourglassCanvas(puppyHourglassCanvas, elapsedMs);
 
-  uint16_t canvas[80 * 160];
-  drawHourglassCanvas(canvas, elapsedMs);
   const uint32_t phase = elapsedMs % 2000U;
-  const float flip = phase < 1600U ? 0.0f :
+  const float angle = phase < 1600U ? 0.0f :
       ((phase - 1600U) / 400.0f) * 3.14159265f;
-  const bool flipped = flip > 0.0f;
-  // Rotate the complete hourglass around its center during the final 400 ms.
-  // Intermediate angles are rendered by inverse mapping into the local canvas.
-  const float c = cosf(flip), sn = sinf(flip);
-  for (int y = 0; y < 160; ++y) {
-    for (int x = 0; x < 160; ++x) {
+  const float c = cosf(angle), sn = sinf(angle);
+
+  for (int y = 0; y < PUPPY_H; ++y) {
+    for (int x = 0; x < PUPPY_W; ++x) {
       const float dx = x - 80.0f, dy = y - 80.0f;
       const int sx = (int)lroundf(c * dx + sn * dy + 40.0f);
       const int sy = (int)lroundf(-sn * dx + c * dy + 80.0f);
       if (sx < 0 || sx >= 80 || sy < 0 || sy >= 160) continue;
-      const uint16_t color = canvas[(size_t)sy * 80 + sx];
-      if (color == 0) continue;
-      frame[(size_t)(PUPPY_Y + y) * SCREEN_WIDTH + PUPPY_X + x] = color;
+      const uint16_t color = puppyHourglassCanvas[(size_t)sy * 80 + sx];
+      if (color != 0)
+        puppyLoaderFrame[(size_t)y * PUPPY_W + x] = color;
     }
-  }
-
-  for (int y = 0; y < PUPPY_H; ++y) {
-    void *row = frame + (size_t)(PUPPY_Y + y) * SCREEN_WIDTH + PUPPY_X;
-    esp_cache_msync(row, PUPPY_W * sizeof(uint16_t),
-                    ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
   }
 }
 
 void puppyAnimationTask(void *parameter) {
   const uint32_t started = millis();
-  uint16_t *front = (uint16_t *)displayFrameBuffers[displayFrontIndex];
   while (puppyAnimationRunning) {
-    drawHourglassDirect(front, millis() - started);
-    vTaskDelay(pdMS_TO_TICKS(20));
+    renderHourglassFrame(millis() - started);
+    {
+      // DisplayFrameScope serializes this update with other drawing and
+      // swaps the completed back buffer only at VSYNC.
+      DisplayFrameScope frame;
+      lcd.pushImage(PUPPY_X, PUPPY_Y, PUPPY_W, PUPPY_H, puppyLoaderFrame);
+    }
+    vTaskDelay(pdMS_TO_TICKS(80));
   }
   puppyAnimationTaskHandle = nullptr;
   vTaskDelete(nullptr);
@@ -383,7 +371,7 @@ void beginPuppyLoader() {
   }
   puppyLoaderBackgroundSaved = true;
   puppyAnimationRunning = true;
-  if (xTaskCreatePinnedToCore(puppyAnimationTask, "hourglass", 4096, nullptr,
+  if (xTaskCreatePinnedToCore(puppyAnimationTask, "hourglass", 8192, nullptr,
                               1, &puppyAnimationTaskHandle, 0) != pdPASS) {
     Serial.println("Could not start hourglass loading animation task.");
     puppyAnimationRunning = false;
