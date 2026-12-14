@@ -1,0 +1,4014 @@
+// =====================================================================
+//  PHOTO FRAME  -  firmware 2.0
+//  CrowPanel 7.0" HMI ESP32 Display V3.0 (ESP32-S3, 800x480 RGB, GT911)
+//
+//  Arduino IDE settings
+//    Board ............ ESP32S3 Dev Module  (Espressif core 3.3.x)
+//    Flash Size ....... 4MB
+//    Partition Scheme . Huge APP (3MB No OTA/1MB SPIFFS)
+//    PSRAM ............ OPI PSRAM
+//    USB CDC On Boot .. Disabled
+//
+//  Libraries
+//    LovyanGFX (Elecrow V3.0 build with the VSYNC Bus_RGB patch - the
+//               same one the previous firmware used)
+//    JPEGDEC 1.8.x, PCA9557, and the existing "touch.h" tab.
+//    The separate QRCode library is NO LONGER needed.
+//
+//  SD card layout
+//    /photos/            your pictures (.jpg / .jpeg)
+//    /startup/           optional greeting: startup_frame_00.jpg ... _08.jpg
+//    /.frame/            created automatically (photo index + thumbnails)
+//
+//  How it is put together
+//    * Everything on screen is drawn into one off-screen canvas and then
+//      copied to the hidden hardware framebuffer, which is swapped in at
+//      VSYNC. Nothing is ever drawn on the visible buffer.
+//    * A background task decodes photos, builds thumbnails and scans the
+//      SD card, so the touchscreen never freezes while a photo loads.
+//      The next slide is decoded ahead of time, so changes are instant.
+//    * A second background task runs the website, so uploads do not
+//      freeze the frame either.
+//
+//  This sketch is written as plain C++ (everything is declared before it
+//  is used and every type is defined before the first function), so it
+//  does not depend on the Arduino IDE generating prototypes.
+// =====================================================================
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <FS.h>
+#include <SD.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <Preferences.h>
+#include <time.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
+#include <esp_random.h>
+
+#include <JPEGDEC.h>
+#include <PCA9557.h>
+#include <LovyanGFX.hpp>
+#include <lgfx/v1/platforms/esp32s3/Panel_RGB.hpp>
+#include <lgfx/v1/platforms/esp32s3/Bus_RGB.hpp>
+
+// =====================================================================
+//  THINGS YOU MAY WANT TO CHANGE
+// =====================================================================
+
+#define FW_VERSION        "2.0"
+#define FRAME_HOSTNAME    "photoframe"      // http://photoframe.local
+#define TRANSITION_MS     650               // length of fade / slide
+#define OVERLAY_MS        6000              // on-photo controls stay this long
+#define IDLE_RETURN_MS    90000             // menus fall back to the slideshow
+#define SD_SPI_HZ         20000000          // lower to 4000000 if the card misbehaves
+#define STARTUP_GREETING_MS 6750            // /startup animation length
+#define MAX_PHOTOS        600
+
+// =====================================================================
+//  HARDWARE
+// =====================================================================
+
+#define TFT_BL 2
+
+#define SD_MOSI 11
+#define SD_MISO 13
+#define SD_SCK  12
+#define SD_CS   10
+
+#define SCREEN_W 800
+#define SCREEN_H 480
+
+#define NAME_LEN 80                         // longest photo file name incl. terminator
+#define THUMB_W  176
+#define THUMB_H  132
+#define THUMBS_PER_PAGE 8
+#define PHOTO_DIR  "/photos"
+#define CACHE_DIR  "/.frame"
+#define THUMB_DIR  "/.frame/t"
+#define INDEX_FILE "/.frame/index.bin"
+
+// =====================================================================
+//  TYPES  (all of them live here, before the first function)
+// =====================================================================
+
+class LGFX : public lgfx::LGFX_Device {
+public:
+  lgfx::Bus_RGB   _bus_instance;
+  lgfx::Panel_RGB _panel_instance;
+
+  LGFX() {
+    auto busConfig = _bus_instance.config();
+    busConfig.panel = &_panel_instance;
+
+    const int8_t dataPins[16] = {
+      15, 7, 6, 5, 4, 9, 46, 3,
+      8, 16, 1, 14, 21, 47, 48, 45
+    };
+    memcpy(busConfig.pin_data, dataPins, sizeof(dataPins));
+
+    busConfig.pin_henable = 41;
+    busConfig.pin_vsync   = 40;
+    busConfig.pin_hsync   = 39;
+    busConfig.pin_pclk    = 0;
+    busConfig.freq_write  = 15000000;
+
+    busConfig.hsync_polarity    = 0;
+    busConfig.hsync_front_porch = 40;
+    busConfig.hsync_pulse_width = 48;
+    busConfig.hsync_back_porch  = 40;
+
+    busConfig.vsync_polarity    = 0;
+    busConfig.vsync_front_porch = 1;
+    busConfig.vsync_pulse_width = 31;
+    busConfig.vsync_back_porch  = 13;
+
+    busConfig.pclk_active_neg = 1;
+    busConfig.de_idle_high    = 0;
+    busConfig.pclk_idle_high  = 0;
+    _bus_instance.config(busConfig);
+
+    auto panelConfig = _panel_instance.config();
+    panelConfig.memory_width  = SCREEN_W;
+    panelConfig.memory_height = SCREEN_H;
+    panelConfig.panel_width   = SCREEN_W;
+    panelConfig.panel_height  = SCREEN_H;
+    _panel_instance.config(panelConfig);
+    _panel_instance.setBus(&_bus_instance);
+
+    setPanel(&_panel_instance);
+  }
+};
+
+// One photo on the SD card. Stored as-is in the index cache file, so do
+// not reorder the fields without bumping INDEX_VERSION.
+struct PhotoInfo {
+  char     name[NAME_LEN];   // file name inside /photos
+  uint32_t size;             // bytes (used to notice replaced files)
+  uint16_t w, h;             // stored pixel size (before EXIF rotation)
+  uint8_t  orient;           // EXIF orientation 1..8
+  uint8_t  flags;            // PHOTO_* bits
+  char     date[20];         // "YYYY:MM:DD HH:MM:SS" or ""
+  float    lat, lon;         // signed decimal degrees
+};
+enum : uint8_t { PHOTO_HAS_DATE = 1, PHOTO_HAS_GPS = 2 };
+
+struct IndexHeader {
+  char     magic[4];
+  uint16_t version;
+  uint16_t recordSize;
+  uint32_t count;
+};
+#define INDEX_VERSION 1
+
+struct ThumbHeader {
+  char     magic[4];
+  uint32_t photoSize;
+};
+
+struct Slide { int16_t a, b; };             // photo indexes, b = -1 for a single photo
+
+enum JobType : uint8_t { JOB_NONE, JOB_SLIDE, JOB_THUMBS, JOB_FILE };
+struct Job {
+  uint32_t  id;
+  uint8_t   type;
+  uint8_t   n;                // photos used
+  uint8_t   fit;
+  uint16_t* dst;              // full-screen target for JOB_SLIDE / JOB_FILE
+  char      path[48];         // JOB_FILE
+  PhotoInfo p[THUMBS_PER_PAGE];
+};
+
+struct DecodeTarget {
+  uint16_t* buf;
+  int w, h;
+  volatile bool* abortFlag;
+  uint32_t calls;
+};
+
+// ---- settings -------------------------------------------------------
+enum SettingId : uint8_t {
+  S_BRIGHT, S_INTERVAL, S_ORDER, S_TRANS, S_FIT, S_PAIRS, S_CAPTION,
+  S_CLOCK, S_TZ, S_NIGHT, S_NFROM, S_NTO, S_COUNT
+};
+enum : uint8_t { ORDER_SHUFFLE, ORDER_OLDEST, ORDER_NEWEST };
+enum : uint8_t { TRANS_FADE, TRANS_SLIDE, TRANS_NONE };
+enum : uint8_t { FIT_BLUR, FIT_BLACK, FIT_FILL };
+
+struct SettingDef {
+  const char* key;            // Preferences key and web name
+  uint8_t def, lo, hi;
+};
+
+struct TimeZoneDef { const char* label; const char* posix; };
+
+// ---- user interface -------------------------------------------------
+enum Screen : uint8_t {
+  SCR_SLIDESHOW, SCR_LIBRARY, SCR_PREVIEW, SCR_ADD, SCR_SETTINGS,
+  SCR_WIFI_LIST, SCR_KEYBOARD, SCR_COLOR_TEST
+};
+
+enum Action : uint8_t {
+  ACT_NONE,
+  ACT_PREV, ACT_NEXT, ACT_PLAY,
+  ACT_OPEN_LIBRARY, ACT_OPEN_SETTINGS, ACT_OPEN_ADD, ACT_HOME, ACT_BACK,
+  ACT_THUMB, ACT_PAGE_PREV, ACT_PAGE_NEXT,
+  ACT_DELETE, ACT_CONFIRM_YES, ACT_CONFIRM_NO, ACT_SHOW_IN_SHOW,
+  ACT_TAB, ACT_SEG, ACT_STEP, ACT_TOGGLE, ACT_SLIDER,
+  ACT_WIFI_OPEN, ACT_WIFI_RESCAN, ACT_WIFI_PICK, ACT_WIFI_OTHER, ACT_WIFI_FORGET,
+  ACT_COLOR_TEST, ACT_RESTART, ACT_RESCAN_SD
+};
+
+struct Hit {
+  int16_t x, y, w, h;
+  int16_t arg;
+  uint8_t act;
+  uint8_t radius;
+};
+#define MAX_HITS 48
+
+struct WifiNet { char ssid[33]; int8_t rssi; bool locked; };
+#define MAX_NETS 15
+
+enum WifiState : uint8_t { WIFI_ST_OFF, WIFI_ST_CONNECTING, WIFI_ST_CONNECTED, WIFI_ST_FAILED };
+enum KbTarget : uint8_t { KB_NONE, KB_SSID, KB_PASSWORD };
+
+struct Key { int16_t x, y, w, h; char label[8]; int16_t code; };
+enum : int16_t { KEY_SHIFT = 256, KEY_SYM, KEY_BKSP, KEY_SPACE, KEY_DONE, KEY_CANCEL, KEY_EYE };
+#define MAX_KEYS 48
+
+// =====================================================================
+//  GLOBALS
+// =====================================================================
+
+LGFX lcd;                                    // panel bring-up + framebuffers
+
+// Existing touchscreen driver tab (touch_init, touch_touched,
+// touch_last_x, touch_last_y). Must come after "lcd".
+#include "touch.h"
+
+PCA9557     Out;
+JPEGDEC     jpeg;
+Preferences prefs;
+WebServer   server(80);
+LGFX_Sprite canvas;                          // everything is drawn here first
+
+// ---- display --------------------------------------------------------
+static uint16_t* canvasPx = nullptr;         // canvas pixels (big-endian RGB565)
+static uint8_t*  fb[2] = { nullptr, nullptr };   // hardware framebuffers (little-endian)
+static int fbBack = 1;
+static int staleTop[2] = { 0, 0 };           // rows of each framebuffer that are older
+static int staleBot[2] = { SCREEN_H, SCREEN_H };   // than the canvas: [top, bot)
+
+// ---- photo library --------------------------------------------------
+static PhotoInfo* libTable[2] = { nullptr, nullptr };   // double-buffered table
+static int  libActive = 0;                   // which table the UI is using
+static int  libCount = 0;                    // photos in the active table (UI view)
+static volatile int  libRefCount = 0;        // records the scanner may look up
+static volatile bool libPendingReady = false;
+static volatile int  libPendingCount = 0;
+static volatile int  libPendingAdded = 0;
+static char libPendingNewName[NAME_LEN] = "";
+static volatile bool scanRequested = false;
+static volatile bool scanRunning = false;
+static volatile int  scanProgress = 0;
+static volatile bool firstScanDone = false;
+static SemaphoreHandle_t libMutex = nullptr;
+static uint8_t* exifScratch = nullptr;       // 64 KB, scanner only
+static bool sdReady = false;
+static volatile uint32_t sdTotalMB = 0, sdUsedMB = 0;
+
+// ---- decoding -------------------------------------------------------
+static SemaphoreHandle_t jpegMutex = nullptr;
+static DecodeTarget decodeTarget = { nullptr, 0, 0, nullptr, 0 };
+static int32_t* colOff0 = nullptr;           // per-column resampling tables
+static int32_t* colOff1 = nullptr;
+static uint8_t* colFrac = nullptr;
+
+static Job  jobNext, jobCur;
+static Job  jobScratch;                      // UI builds requests here
+static SemaphoreHandle_t jobMutex = nullptr;
+static volatile bool jobPending = false, jobAbort = false;
+static volatile uint32_t jobDoneId = 0;
+static volatile bool jobDoneOk = false;
+static uint32_t jobSeq = 0;
+static TaskHandle_t workerTask = nullptr;
+
+static uint16_t* slideCur = nullptr;         // photo on screen
+static uint16_t* slideNext = nullptr;        // photo being prepared
+static uint16_t* thumbPx[THUMBS_PER_PAGE] = { nullptr };
+static volatile uint32_t thumbReadyMask = 0;
+
+// ---- settings -------------------------------------------------------
+static const SettingDef SETTINGS[S_COUNT] = {
+  { "brightness", 220, 10, 255 },
+  { "interval",     2,  0,   9 },
+  { "order",  ORDER_SHUFFLE, 0, 2 },
+  { "trans",  TRANS_FADE,    0, 2 },
+  { "fit",    FIT_BLUR,      0, 2 },
+  { "pairs",        1,  0,   1 },
+  { "caption",      1,  0,   1 },
+  { "clock",        0,  0,   1 },
+  { "tz",           0,  0,  10 },
+  { "night",        0,  0,   1 },
+  { "night_from",  22,  0,  23 },
+  { "night_to",     7,  0,  23 },
+};
+static uint8_t cfg[S_COUNT];
+static volatile int16_t webSetting[S_COUNT];          // -1 = nothing waiting
+static const uint16_t INTERVALS[10] = { 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600 };
+static const char* const INTERVAL_LABELS[10] = {
+  "5 seconds", "10 seconds", "15 seconds", "30 seconds", "1 minute",
+  "2 minutes", "5 minutes", "10 minutes", "30 minutes", "1 hour" };
+static const TimeZoneDef TIMEZONES[11] = {
+  { "US Eastern",   "EST5EDT,M3.2.0,M11.1.0" },
+  { "US Central",   "CST6CDT,M3.2.0,M11.1.0" },
+  { "US Mountain",  "MST7MDT,M3.2.0,M11.1.0" },
+  { "Arizona",      "MST7" },
+  { "US Pacific",   "PST8PDT,M3.2.0,M11.1.0" },
+  { "Alaska",       "AKST9AKDT,M3.2.0,M11.1.0" },
+  { "Hawaii",       "HST10" },
+  { "Atlantic",     "AST4ADT,M3.2.0,M11.1.0" },
+  { "UK / Ireland", "GMT0BST,M3.5.0/1,M10.5.0" },
+  { "Central Europe", "CET-1CEST,M3.5.0,M10.5.0/3" },
+  { "UTC",          "UTC0" },
+};
+
+// ---- slideshow ------------------------------------------------------
+static int16_t* photoOrder = nullptr;        // photo indexes in play order
+static Slide*   slides = nullptr;
+static int      slideCount = 0;
+static int      curSlide = -1;               // index in slides[], -1 = not in the list
+static int      shownPos = 0;                // 1-based position for "12 of 87"
+static PhotoInfo shownA, shownB;             // what is on screen right now
+static bool     shownValid = false, shownPair = false;
+static int      nextReady = -1;              // slide already decoded into slideNext
+static int      wantSlide = -1;              // slide we are waiting for
+static uint32_t wantJob = 0;
+static int8_t   wantDir = 1;
+static bool     wantUser = false;
+static int      wantFailures = 0;
+static int      preloadSlide = -1;
+static uint32_t preloadJob = 0;
+static bool     transActive = false;
+static uint32_t transStart = 0;
+static int      transTo = -1;
+static int8_t   transDir = 1;
+static uint8_t  transKind = TRANS_FADE;
+static uint32_t slideShownAt = 0;
+static bool     slideshowPaused = false;
+static bool     needFreshSlide = false;
+static volatile uint8_t remoteCmd = 0;       // set by the website: 1 prev, 2 next, 3 play/pause
+
+// ---- user interface state ------------------------------------------
+static Screen   screen = SCR_SLIDESHOW;
+static Hit      hits[MAX_HITS];
+static int      hitCount = 0;
+static bool     overlayVisible = false;
+static uint32_t overlayUntil = 0;
+static uint32_t lastTouchAt = 0;
+static int16_t* libView = nullptr;           // photo indexes, newest first
+static int      galleryPage = 0;
+static uint32_t galleryJob = 0;
+static uint32_t galleryMaskShown = 0;
+static int      previewPhoto = -1;           // index into libView
+static uint32_t previewJob = 0;
+static bool     previewReady = false, previewFailed = false;
+static bool     confirmOpen = false;
+static uint8_t  settingsTab = 0;
+static Screen   addReturn = SCR_SLIDESHOW;
+static char     toastText[64] = "";
+static uint32_t toastUntil = 0;
+static bool     loaderActive = false;
+static uint32_t loaderSince = 0, loaderLastFrame = 0;
+static bool     sleeping = false;
+static uint32_t wakeUntil = 0;
+static int      lastClockMinute = -1;
+static uint32_t greetingHeldUntil = 0;       // keep the greeting up until the first photo is ready
+
+// touch tracking
+static bool     touchDown = false;
+static int      downX = 0, downY = 0, lastX = 0, lastY = 0;
+static int      pressHit = -1;
+static bool     pressCancelled = false;
+static int      pressKey = -1;
+
+// keyboard
+static Key      keys[MAX_KEYS];
+static int      keyCount = 0;
+static KbTarget kbTarget = KB_NONE;
+static char     kbText[65] = "";
+static uint8_t  kbLayer = 0;                 // 0 lower, 1 upper, 2 symbols
+static bool     kbShow = true;
+static Screen   kbReturn = SCR_SETTINGS;
+static char     pendingSsid[33] = "";       // network being set up
+
+// ---- Wi-Fi ----------------------------------------------------------
+static char     wifiSsid[33] = "";
+static char     wifiPass[65] = "";
+static WifiState wifiState = WIFI_ST_OFF;
+static uint32_t wifiSince = 0, wifiLastPoll = 0, wifiLastRetry = 0;
+static bool     wifiAnnounce = false;        // show a toast when this attempt finishes
+static bool     webStarted = false;
+static char     ipText[20] = "";
+static WifiNet  nets[MAX_NETS];
+static int      netCount = 0;
+static bool     netScanning = false;
+static int      netPage = 0;
+
+// ---- website --------------------------------------------------------
+static File     upFile;
+static int      upStatus = 0;
+static const char* upMessage = "";
+static volatile bool uploadsPending = false;
+static volatile uint32_t lastUploadAt = 0;
+extern const char INDEX_HTML[] PROGMEM;
+
+// =====================================================================
+//  SMALL HELPERS
+// =====================================================================
+
+static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+static void photoPath(const char* name, char* out, size_t n) {
+  snprintf(out, n, PHOTO_DIR "/%s", name);
+}
+
+static void thumbPath(const char* name, char* out, size_t n) {
+  snprintf(out, n, THUMB_DIR "/%s.t", name);
+}
+
+static bool hasJpegExtension(const char* name) {
+  size_t n = strlen(name);
+  if (n > 4 && strcasecmp(name + n - 4, ".jpg") == 0) return true;
+  if (n > 5 && strcasecmp(name + n - 5, ".jpeg") == 0) return true;
+  return false;
+}
+
+static void* psAlloc(size_t bytes) {
+  void* p = ps_malloc(bytes);
+  if (!p) Serial.printf("PSRAM allocation of %u bytes failed\n", (unsigned)bytes);
+  return p;
+}
+
+// =====================================================================
+//  DISPLAY: canvas -> hidden framebuffer -> VSYNC swap
+// =====================================================================
+
+// Copy 16-bit pixels while swapping their two bytes (canvas is big-endian,
+// the panel framebuffer is little-endian). Both pointers are 4-byte aligned
+// because every row starts on a multiple of 1600 bytes.
+static void swapCopy(uint16_t* dst, const uint16_t* src, size_t pixels) {
+  const uint32_t* s = (const uint32_t*)src;
+  uint32_t* d = (uint32_t*)dst;
+  size_t pairs = pixels >> 1;
+  for (size_t i = 0; i < pairs; ++i) {
+    uint32_t v = s[i];
+    d[i] = ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
+  }
+  if (pixels & 1) dst[pixels - 1] = __builtin_bswap16(src[pixels - 1]);
+}
+
+static void markDirty(int y0, int y1) {
+  y0 = clampi(y0, 0, SCREEN_H);
+  y1 = clampi(y1, 0, SCREEN_H);
+  if (y1 <= y0) return;
+  for (int i = 0; i < 2; ++i) {
+    if (staleBot[i] <= staleTop[i]) { staleTop[i] = y0; staleBot[i] = y1; }
+    else {
+      if (y0 < staleTop[i]) staleTop[i] = y0;
+      if (y1 > staleBot[i]) staleBot[i] = y1;
+    }
+  }
+}
+
+static void markAllDirty() { markDirty(0, SCREEN_H); }
+
+// Show the hidden framebuffer at the next VSYNC and make the other one hidden.
+static void flipBuffers() {
+  if (lcd._bus_instance.presentFrameBuffer(fb[fbBack], 100)) {
+    fbBack ^= 1;
+  } else {
+    Serial.println("VSYNC presentation timed out; keeping the current frame.");
+  }
+}
+
+// Bring the hidden framebuffer up to date with the canvas, then swap.
+static void present() {
+  const int b = fbBack;
+  if (staleBot[b] <= staleTop[b]) return;              // nothing changed
+  const int y0 = staleTop[b], y1 = staleBot[b];
+  swapCopy((uint16_t*)fb[b] + (size_t)y0 * SCREEN_W,
+           canvasPx + (size_t)y0 * SCREEN_W,
+           (size_t)(y1 - y0) * SCREEN_W);
+  staleTop[b] = SCREEN_H; staleBot[b] = 0;
+  flipBuffers();
+}
+
+static bool initDisplayBuffers() {
+  fb[0] = lcd._bus_instance.getFrameBuffer(0);
+  fb[1] = lcd._bus_instance.getFrameBuffer(1);
+  if (!fb[0] || !fb[1]) return false;
+  fbBack = 1;
+
+  canvas.setPsram(true);
+  canvas.setColorDepth(16);
+  canvasPx = (uint16_t*)canvas.createSprite(SCREEN_W, SCREEN_H);
+  if (!canvasPx) return false;
+  canvas.fillScreen(0x000000u);
+  markAllDirty();
+  Serial.printf("Framebuffers %p %p, canvas %p\n", fb[0], fb[1], canvasPx);
+  return true;
+}
+
+// =====================================================================
+//  SETTINGS
+// =====================================================================
+
+static void loadSettings() {
+  for (int i = 0; i < S_COUNT; ++i) {
+    int v = prefs.getUChar(SETTINGS[i].key, SETTINGS[i].def);
+    cfg[i] = (uint8_t)clampi(v, SETTINGS[i].lo, SETTINGS[i].hi);
+    webSetting[i] = -1;
+  }
+  String s = prefs.getString("wifi_ssid", "");
+  String p = prefs.getString("wifi_pass", "");
+  strlcpy(wifiSsid, s.c_str(), sizeof(wifiSsid));
+  strlcpy(wifiPass, p.c_str(), sizeof(wifiPass));
+}
+
+static void applyBacklight() {
+  ledcWrite(TFT_BL, sleeping ? 0 : cfg[S_BRIGHT]);
+}
+
+static void applyTimeZone() {
+  setenv("TZ", TIMEZONES[cfg[S_TZ]].posix, 1);
+  tzset();
+}
+
+// =====================================================================
+//  JPEG HEADER + EXIF READER
+//  Reads just enough of a file to learn its size, rotation, date and GPS.
+// =====================================================================
+
+static uint16_t rd16(const uint8_t* p, bool le) {
+  return le ? (uint16_t)(p[0] | (p[1] << 8)) : (uint16_t)((p[0] << 8) | p[1]);
+}
+
+static uint32_t rd32(const uint8_t* p, bool le) {
+  return le ? ((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24))
+            : (((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3]);
+}
+
+// Find a tag in an IFD. Returns the position of its 12-byte entry or 0.
+static uint32_t exifFind(const uint8_t* t, uint32_t n, bool le, uint32_t ifd, uint16_t tag) {
+  if (ifd == 0 || ifd + 2 > n) return 0;
+  uint32_t count = rd16(t + ifd, le);
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t e = ifd + 2 + i * 12;
+    if (e + 12 > n) return 0;
+    if (rd16(t + e, le) == tag) return e;
+  }
+  return 0;
+}
+
+// Copy an ASCII tag value into out (always terminated). Returns its length.
+static int exifAscii(const uint8_t* t, uint32_t n, bool le, uint32_t entry, char* out, int outSize) {
+  out[0] = 0;
+  if (!entry || rd16(t + entry + 2, le) != 2) return 0;
+  uint32_t count = rd32(t + entry + 4, le);
+  uint32_t pos = count <= 4 ? entry + 8 : rd32(t + entry + 8, le);
+  if (pos >= n || count > n - pos) return 0;
+  int len = 0;
+  for (uint32_t i = 0; i < count && len < outSize - 1; ++i) {
+    char c = (char)t[pos + i];
+    if (c == 0) break;
+    out[len++] = c;
+  }
+  out[len] = 0;
+  return len;
+}
+
+// Degrees/minutes/seconds rationals -> decimal degrees, or -1 on error.
+static double exifDegrees(const uint8_t* t, uint32_t n, bool le, uint32_t entry) {
+  if (!entry || rd16(t + entry + 2, le) != 5 || rd32(t + entry + 4, le) < 3) return -1.0;
+  uint32_t pos = rd32(t + entry + 8, le);
+  if (pos >= n || 24 > n - pos) return -1.0;
+  double result = 0.0, unit = 1.0;
+  for (int i = 0; i < 3; ++i) {
+    uint32_t num = rd32(t + pos + i * 8, le);
+    uint32_t den = rd32(t + pos + i * 8 + 4, le);
+    if (den == 0) return -1.0;
+    result += ((double)num / (double)den) / unit;
+    unit *= 60.0;
+  }
+  return result;
+}
+
+static bool looksLikeExifDate(const char* s) {
+  if (strlen(s) < 19) return false;
+  static const char pattern[] = "dddd:dd:dd dd:dd:dd";
+  for (int i = 0; i < 19; ++i) {
+    if (pattern[i] == 'd') { if (s[i] < '0' || s[i] > '9') return false; }
+    else if (i == 10) { if (s[i] != ' ' && s[i] != 'T') return false; }
+    else if (s[i] != ':' && s[i] != '-') return false;
+  }
+  return !(s[0] == '0' && s[1] == '0' && s[2] == '0' && s[3] == '0');
+}
+
+// t points at the TIFF header inside the EXIF segment.
+static void parseExif(const uint8_t* t, uint32_t n, PhotoInfo* pi) {
+  if (n < 8) return;
+  bool le;
+  if (t[0] == 'I' && t[1] == 'I') le = true;
+  else if (t[0] == 'M' && t[1] == 'M') le = false;
+  else return;
+  if (rd16(t + 2, le) != 42) return;
+  const uint32_t ifd0 = rd32(t + 4, le);
+
+  uint32_t e = exifFind(t, n, le, ifd0, 0x0112);            // Orientation
+  if (e && rd16(t + e + 2, le) == 3) {
+    uint16_t o = rd16(t + e + 8, le);
+    if (o >= 1 && o <= 8) pi->orient = (uint8_t)o;
+  }
+
+  char text[24];
+  e = exifFind(t, n, le, ifd0, 0x8769);                     // Exif sub-IFD
+  if (e) {
+    uint32_t sub = rd32(t + e + 8, le);
+    uint32_t d = exifFind(t, n, le, sub, 0x9003);           // DateTimeOriginal
+    if (!d) d = exifFind(t, n, le, sub, 0x9004);            // DateTimeDigitized
+    if (exifAscii(t, n, le, d, text, sizeof(text)) >= 19 && looksLikeExifDate(text)) {
+      memcpy(pi->date, text, 19); pi->date[19] = 0;
+      pi->flags |= PHOTO_HAS_DATE;
+    }
+  }
+  if (!(pi->flags & PHOTO_HAS_DATE)) {
+    uint32_t d = exifFind(t, n, le, ifd0, 0x0132);          // DateTime
+    if (exifAscii(t, n, le, d, text, sizeof(text)) >= 19 && looksLikeExifDate(text)) {
+      memcpy(pi->date, text, 19); pi->date[19] = 0;
+      pi->flags |= PHOTO_HAS_DATE;
+    }
+  }
+
+  e = exifFind(t, n, le, ifd0, 0x8825);                     // GPS IFD
+  if (e) {
+    uint32_t gps = rd32(t + e + 8, le);
+    char latRef[4], lonRef[4];
+    exifAscii(t, n, le, exifFind(t, n, le, gps, 1), latRef, sizeof(latRef));
+    exifAscii(t, n, le, exifFind(t, n, le, gps, 3), lonRef, sizeof(lonRef));
+    double lat = exifDegrees(t, n, le, exifFind(t, n, le, gps, 2));
+    double lon = exifDegrees(t, n, le, exifFind(t, n, le, gps, 4));
+    if (lat >= 0 && lon >= 0 && lat <= 90.0 && lon <= 180.0 && latRef[0] && lonRef[0] &&
+        !(lat == 0.0 && lon == 0.0)) {
+      pi->lat = (float)((latRef[0] == 'S' || latRef[0] == 's') ? -lat : lat);
+      pi->lon = (float)((lonRef[0] == 'W' || lonRef[0] == 'w') ? -lon : lon);
+      pi->flags |= PHOTO_HAS_GPS;
+    }
+  }
+}
+
+// Fills w, h, orient, flags, date, lat, lon (name and size are left alone).
+// "scratch" must hold 65536 bytes.
+static bool readPhotoInfo(const char* path, PhotoInfo* pi, uint8_t* scratch) {
+  pi->w = pi->h = 0; pi->orient = 1; pi->flags = 0; pi->date[0] = 0; pi->lat = pi->lon = 0;
+  File f = SD.open(path, FILE_READ);
+  if (!f) return false;
+  uint8_t h[8];
+  bool gotSize = false, gotExif = false;
+  if (f.read(h, 2) == 2 && h[0] == 0xFF && h[1] == 0xD8) {
+    uint32_t pos = 2;
+    const uint32_t fileSize = f.size();
+    for (int guard = 0; guard < 200 && pos + 4 <= fileSize; ++guard) {
+      if (!f.seek(pos) || f.read(h, 4) != 4) break;
+      if (h[0] != 0xFF) break;
+      const uint8_t m = h[1];
+      if (m == 0xFF) { pos += 1; continue; }                       // padding
+      if (m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7)) { pos += 2; continue; }
+      if (m == 0xD9 || m == 0xDA) break;                           // image data starts
+      const uint32_t len = ((uint32_t)h[2] << 8) | h[3];
+      if (len < 2) break;
+      const bool sof = (m >= 0xC0 && m <= 0xCF) && m != 0xC4 && m != 0xC8 && m != 0xCC;
+      if (sof) {
+        if (f.read(h, 5) == 5) {
+          pi->h = (uint16_t)((h[1] << 8) | h[2]);
+          pi->w = (uint16_t)((h[3] << 8) | h[4]);
+          gotSize = pi->w > 0 && pi->h > 0;
+        }
+        break;
+      }
+      if (m == 0xE1 && !gotExif && len >= 16 && scratch) {
+        const uint32_t want = len - 2;
+        if ((uint32_t)f.read(scratch, want) == want && memcmp(scratch, "Exif\0\0", 6) == 0) {
+          parseExif(scratch + 6, want - 6, pi);
+          gotExif = true;
+        }
+      }
+      pos += 2 + len;
+    }
+  }
+  f.close();
+  return gotSize;
+}
+
+static bool photoIsPortrait(const PhotoInfo* p) {
+  const bool turned = p->orient >= 5 && p->orient <= 8;
+  const int w = turned ? p->h : p->w;
+  const int h = turned ? p->w : p->h;
+  return h > w;
+}
+
+// =====================================================================
+//  PHOTO RENDERING
+//  JPEG -> temporary buffer -> smooth resample (with EXIF rotation) into
+//  a screen-format buffer. Used for slides, previews and thumbnails.
+// =====================================================================
+
+static int32_t jpegReadCb(JPEGFILE* jf, uint8_t* buf, int32_t len) {
+  File* f = (File*)jf->fHandle;
+  int32_t got = (int32_t)f->read(buf, len);
+  if (got < 0) got = 0;
+  jf->iPos += got;
+  return got;
+}
+
+static int32_t jpegSeekCb(JPEGFILE* jf, int32_t pos) {
+  File* f = (File*)jf->fHandle;
+  f->seek(pos);
+  jf->iPos = pos;
+  return pos;
+}
+
+static void jpegCloseCb(void* handle) { (void)handle; }
+
+// JPEGDEC hands over blocks of decoded pixels; store them in the temporary image.
+static int jpegDrawCb(JPEGDRAW* d) {
+  DecodeTarget& t = decodeTarget;
+  if (t.abortFlag && *t.abortFlag) return 0;
+  if ((++t.calls & 63) == 0) vTaskDelay(1);            // let Wi-Fi and the idle task breathe
+  int w = d->iWidthUsed;
+  int h = d->iHeight;
+  if (d->x < 0 || d->y < 0) return 1;
+  if (d->x + w > t.w) w = t.w - d->x;
+  if (d->y + h > t.h) h = t.h - d->y;
+  if (w <= 0 || h <= 0) return 1;
+  for (int row = 0; row < h; ++row) {
+    memcpy(t.buf + (size_t)(d->y + row) * t.w + d->x,
+           d->pPixels + (size_t)row * d->iWidth,
+           (size_t)w * sizeof(uint16_t));
+  }
+  return 1;
+}
+
+// How large the picture is drawn inside a region, and where.
+static void fitRect(int ow, int oh, int rw, int rh, uint8_t fit, int* drawW, int* drawH) {
+  const float sx = (float)rw / (float)ow;
+  const float sy = (float)rh / (float)oh;
+  const float s = (fit == FIT_FILL) ? (sx > sy ? sx : sy) : (sx < sy ? sx : sy);
+  int w = (int)lroundf(ow * s), h = (int)lroundf(oh * s);
+  // Hide one-pixel slivers caused by rounding.
+  if (abs(w - rw) <= 1) w = rw;
+  if (abs(h - rh) <= 1) h = rh;
+  *drawW = w < 1 ? 1 : w;
+  *drawH = h < 1 ? 1 : h;
+}
+
+static inline uint32_t spread565(uint16_t p) { return ((uint32_t)p | ((uint32_t)p << 16)) & 0x07E0F81Fu; }
+
+static const uint8_t BAYER4[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+
+#define BLUR_W 24
+#define BLUR_H 16
+
+// Soft, darkened, enlarged copy of the photo for the bars beside it.
+static void paintBlurBackground(const uint16_t* src, int32_t base, int32_t stepX, int32_t stepY,
+                                int ow, int oh, uint16_t* dst, int stride,
+                                int rx, int ry, int rw, int rh,
+                                int px0, int py0, int px1, int py1) {
+  // 1. Average the photo (cover-cropped to the region) down to a tiny grid.
+  static uint8_t tiny[3][BLUR_W * BLUR_H];
+  static uint8_t soft[3][BLUR_W * BLUR_H];
+  float winW = ow, winH = oh;
+  if ((float)ow * rh > (float)oh * rw) winW = (float)oh * rw / rh; else winH = (float)ow * rh / rw;
+  const float winX = (ow - winW) * 0.5f, winY = (oh - winH) * 0.5f;
+  for (int j = 0; j < BLUR_H; ++j) {
+    for (int i = 0; i < BLUR_W; ++i) {
+      uint32_t r = 0, g = 0, b = 0;
+      for (int s = 0; s < 16; ++s) {
+        int u = (int)(winX + (i + ((s & 3) + 0.5f) * 0.25f) * winW / BLUR_W);
+        int v = (int)(winY + (j + ((s >> 2) + 0.5f) * 0.25f) * winH / BLUR_H);
+        u = clampi(u, 0, ow - 1); v = clampi(v, 0, oh - 1);
+        const uint16_t p = src[base + u * stepX + v * stepY];
+        r += (p >> 11) & 0x1F; g += (p >> 5) & 0x3F; b += p & 0x1F;
+      }
+      // 16 samples: scale to 8 bits and darken to about 45 %.
+      tiny[0][j * BLUR_W + i] = (uint8_t)((r * 8 * 115) >> 12);
+      tiny[1][j * BLUR_W + i] = (uint8_t)((g * 4 * 115) >> 12);
+      tiny[2][j * BLUR_W + i] = (uint8_t)((b * 8 * 115) >> 12);
+    }
+  }
+  // 2. One 3x3 box blur pass.
+  for (int c = 0; c < 3; ++c) {
+    for (int j = 0; j < BLUR_H; ++j) {
+      for (int i = 0; i < BLUR_W; ++i) {
+        int sum = 0, cnt = 0;
+        for (int dj = -1; dj <= 1; ++dj) {
+          for (int di = -1; di <= 1; ++di) {
+            const int ii = i + di, jj = j + dj;
+            if (ii < 0 || jj < 0 || ii >= BLUR_W || jj >= BLUR_H) continue;
+            sum += tiny[c][jj * BLUR_W + ii]; ++cnt;
+          }
+        }
+        soft[c][j * BLUR_W + i] = (uint8_t)(sum / cnt);
+      }
+    }
+  }
+  // 3. Stretch it smoothly over every pixel the photo itself will not cover.
+  for (int y = ry; y < ry + rh; ++y) {
+    int32_t gy = ((2 * (y - ry) + 1) * BLUR_H * 128) / rh - 128;      // 8.8 fixed point
+    gy = clampi(gy, 0, (BLUR_H - 1) * 256);
+    const int iy = gy >> 8, fy = gy & 255;
+    const int iy1 = iy + 1 < BLUR_H ? iy + 1 : iy;
+    uint16_t* out = dst + (size_t)y * stride;
+    const bool rowInsidePhoto = (y >= py0 && y < py1);
+    for (int x = rx; x < rx + rw; ++x) {
+      if (rowInsidePhoto && x >= px0 && x < px1) { x = px1 - 1; continue; }
+      int32_t gx = ((2 * (x - rx) + 1) * BLUR_W * 128) / rw - 128;
+      gx = clampi(gx, 0, (BLUR_W - 1) * 256);
+      const int ix = gx >> 8, fx = gx & 255;
+      const int ix1 = ix + 1 < BLUR_W ? ix + 1 : ix;
+      const int dither = BAYER4[((y & 3) << 2) | (x & 3)];             // 0..15
+      int ch[3];
+      for (int c = 0; c < 3; ++c) {
+        const uint8_t* s = soft[c];
+        const int top = s[iy * BLUR_W + ix] * (256 - fx) + s[iy * BLUR_W + ix1] * fx;
+        const int bot = s[iy1 * BLUR_W + ix] * (256 - fx) + s[iy1 * BLUR_W + ix1] * fx;
+        ch[c] = (top * (256 - fy) + bot * fy) >> 12;                   // 0..4080 (8.4)
+      }
+      int r = (ch[0] + dither * 8) >> 7; if (r > 31) r = 31;
+      int g = (ch[1] + dither * 4) >> 6; if (g > 63) g = 63;
+      int b = (ch[2] + dither * 8) >> 7; if (b > 31) b = 31;
+      out[x] = __builtin_bswap16((uint16_t)((r << 11) | (g << 5) | b));
+    }
+    if ((y & 31) == 31) vTaskDelay(1);
+  }
+}
+
+// src: decoded picture, dw x dh, little-endian RGB565, not yet rotated.
+// Draws it rotated per EXIF and scaled into the region of dst (big-endian).
+static void resampleInto(const uint16_t* src, int dw, int dh, int orient,
+                         uint16_t* dst, int stride, int rx, int ry, int rw, int rh,
+                         uint8_t fit, volatile bool* abortFlag) {
+  if (orient < 1 || orient > 8) orient = 1;
+  const bool turned = orient >= 5;
+  const int ow = turned ? dh : dw;          // size after rotation
+  const int oh = turned ? dw : dh;
+
+  // index of rotated pixel (ox, oy) inside src = base + ox*stepX + oy*stepY
+  int32_t base = 0, stepX = 1, stepY = dw;
+  switch (orient) {
+    case 2: base = dw - 1;                 stepX = -1;  stepY = dw;  break;
+    case 3: base = dh * dw - 1;            stepX = -1;  stepY = -dw; break;
+    case 4: base = (dh - 1) * dw;          stepX = 1;   stepY = -dw; break;
+    case 5: base = 0;                      stepX = dw;  stepY = 1;   break;
+    case 6: base = (dh - 1) * dw;          stepX = -dw; stepY = 1;   break;
+    case 7: base = dh * dw - 1;            stepX = -dw; stepY = -1;  break;
+    case 8: base = dw - 1;                 stepX = dw;  stepY = -1;  break;
+    default: break;
+  }
+
+  int drawW, drawH;
+  fitRect(ow, oh, rw, rh, fit, &drawW, &drawH);
+  const int x0 = rx + (rw - drawW) / 2;     // may be left of the region when filling
+  const int y0 = ry + (rh - drawH) / 2;
+  const int cx0 = x0 > rx ? x0 : rx;
+  const int cy0 = y0 > ry ? y0 : ry;
+  const int cx1 = (x0 + drawW) < (rx + rw) ? (x0 + drawW) : (rx + rw);
+  const int cy1 = (y0 + drawH) < (ry + rh) ? (y0 + drawH) : (ry + rh);
+
+  if (fit == FIT_BLUR && (cx0 > rx || cy0 > ry || cx1 < rx + rw || cy1 < ry + rh)) {
+    paintBlurBackground(src, base, stepX, stepY, ow, oh, dst, stride, rx, ry, rw, rh, cx0, cy0, cx1, cy1);
+  }
+
+  // Per-column source positions (16.16 fixed point, sampled at pixel centres).
+  for (int x = cx0; x < cx1; ++x) {
+    int64_t f = (((int64_t)(2 * (x - x0) + 1) * ow) << 15) / drawW - 32768;
+    if (f < 0) f = 0;
+    int ix = (int)(f >> 16);
+    int frac = (int)((f >> 11) & 31);
+    int ix1 = ix + 1;
+    if (ix >= ow - 1) { ix = ow - 1; ix1 = ix; frac = 0; }
+    colOff0[x - cx0] = ix * stepX;
+    colOff1[x - cx0] = ix1 * stepX;
+    colFrac[x - cx0] = (uint8_t)frac;
+  }
+
+  const int span = cx1 - cx0;
+  for (int y = cy0; y < cy1; ++y) {
+    if (abortFlag && *abortFlag) return;
+    int64_t f = (((int64_t)(2 * (y - y0) + 1) * oh) << 15) / drawH - 32768;
+    if (f < 0) f = 0;
+    int iy = (int)(f >> 16);
+    uint32_t wy = (uint32_t)((f >> 11) & 31);
+    int iy1 = iy + 1;
+    if (iy >= oh - 1) { iy = oh - 1; iy1 = iy; wy = 0; }
+    const uint16_t* row0 = src + base + iy * stepY;
+    const uint16_t* row1 = src + base + iy1 * stepY;
+    uint16_t* out = dst + (size_t)y * stride + cx0;
+    for (int i = 0; i < span; ++i) {
+      const uint32_t wx = colFrac[i];
+      const int32_t o0 = colOff0[i], o1 = colOff1[i];
+      const uint32_t top = ((spread565(row0[o0]) * (32 - wx) + spread565(row0[o1]) * wx) >> 5) & 0x07E0F81Fu;
+      const uint32_t bot = ((spread565(row1[o0]) * (32 - wx) + spread565(row1[o1]) * wx) >> 5) & 0x07E0F81Fu;
+      const uint32_t mix = ((top * (32 - wy) + bot * wy) >> 5) & 0x07E0F81Fu;
+      out[i] = __builtin_bswap16((uint16_t)(mix | (mix >> 16)));
+    }
+    if ((y & 31) == 31) vTaskDelay(1);
+  }
+}
+
+// Decode one JPEG file into a region of dst. Safe to call from any task.
+static bool renderPhotoInto(const char* path, uint16_t* dst, int stride,
+                            int rx, int ry, int rw, int rh, uint8_t fit,
+                            volatile bool* abortFlag) {
+  xSemaphoreTake(jpegMutex, portMAX_DELAY);
+  bool ok = false, opened = false;
+  uint8_t* fileBuf = nullptr;
+  uint16_t* tmp = nullptr;
+  File f;
+  const uint32_t started = millis();
+  int divisor = 1, sw = 0, sh = 0;
+
+  do {
+    f = SD.open(path, FILE_READ);
+    if (!f) { Serial.printf("Cannot open %s\n", path); break; }
+    const size_t fileSize = f.size();
+    if (fileSize < 4) break;
+
+    // Small files are read in one go (much faster than many small SD reads);
+    // big camera originals are streamed so they do not need extra memory.
+    if (fileSize <= 1536u * 1024u) fileBuf = (uint8_t*)ps_malloc(fileSize);
+    if (fileBuf) {
+      size_t got = 0;
+      while (got < fileSize) {
+        if (abortFlag && *abortFlag) break;
+        size_t chunk = fileSize - got; if (chunk > 32768) chunk = 32768;
+        int n = f.read(fileBuf + got, chunk);
+        if (n <= 0) break;
+        got += n;
+      }
+      f.close();
+      if (got != fileSize) break;
+      if (!jpeg.openRAM(fileBuf, (int)fileSize, jpegDrawCb)) break;
+    } else {
+      if (!jpeg.open((void*)&f, (int)fileSize, jpegCloseCb, jpegReadCb, jpegSeekCb, jpegDrawCb)) break;
+    }
+    opened = true;
+
+    sw = jpeg.getWidth(); sh = jpeg.getHeight();
+    if (sw < 1 || sh < 1) break;
+    int orient = jpeg.getOrientation();
+    if (orient < 1 || orient > 8) orient = 1;
+    const bool turned = orient >= 5;
+    const int ow = turned ? sh : sw, oh = turned ? sw : sh;
+    int drawW, drawH;
+    fitRect(ow, oh, rw, rh, fit, &drawW, &drawH);
+
+    // Let JPEGDEC shrink by 2/4/8 while the result stays at least as big as needed.
+    divisor = 8;
+    while (divisor > 1 && ((ow + divisor - 1) / divisor < drawW || (oh + divisor - 1) / divisor < drawH)) divisor >>= 1;
+    const bool progressive = (jpeg.getJPEGType() == JPEG_MODE_PROGRESSIVE);
+    if (progressive) divisor = 8;                     // JPEGDEC only offers 1/8 for these
+
+    int dw = 0, dh = 0;
+    for (;;) {
+      dw = (sw + divisor - 1) / divisor;
+      dh = (sh + divisor - 1) / divisor;
+      tmp = (uint16_t*)ps_malloc((size_t)dw * dh * sizeof(uint16_t));
+      if (tmp || divisor >= 8) break;
+      divisor <<= 1;                                  // not enough memory: decode smaller
+    }
+    if (!tmp) { Serial.println("No memory for the decode buffer."); break; }
+    memset(tmp, 0, (size_t)dw * dh * sizeof(uint16_t));
+
+    decodeTarget.buf = tmp; decodeTarget.w = dw; decodeTarget.h = dh;
+    decodeTarget.abortFlag = abortFlag; decodeTarget.calls = 0;
+    jpeg.setPixelType(RGB565_LITTLE_ENDIAN);
+    int options = 0;
+    if (divisor == 2) options = JPEG_SCALE_HALF;
+    else if (divisor == 4) options = JPEG_SCALE_QUARTER;
+    else if (divisor == 8) options = JPEG_SCALE_EIGHTH;
+    const int rc = jpeg.decode(0, 0, options);
+    if (abortFlag && *abortFlag) break;
+    if (!rc) { Serial.printf("JPEG decode error %d in %s\n", jpeg.getLastError(), path); break; }
+
+    resampleInto(tmp, dw, dh, orient, dst, stride, rx, ry, rw, rh, fit, abortFlag);
+    ok = !(abortFlag && *abortFlag);
+  } while (false);
+
+  if (opened) jpeg.close();
+  if (f) f.close();
+  if (tmp) free(tmp);
+  if (fileBuf) free(fileBuf);
+  xSemaphoreGive(jpegMutex);
+  if (ok) {
+    Serial.printf("Rendered %s (%dx%d, 1/%d) in %lu ms\n", path, sw, sh, divisor,
+                  (unsigned long)(millis() - started));
+  }
+  return ok;
+}
+
+// ---- thumbnails -------------------------------------------------------
+
+static bool loadThumb(const PhotoInfo* p, uint16_t* dst) {
+  char path[NAME_LEN + 24];
+  thumbPath(p->name, path, sizeof(path));
+  File f = SD.open(path, FILE_READ);
+  if (!f) return false;
+  ThumbHeader h;
+  const size_t bytes = (size_t)THUMB_W * THUMB_H * 2;
+  bool ok = f.read((uint8_t*)&h, sizeof(h)) == (int)sizeof(h) &&
+            memcmp(h.magic, "PFT1", 4) == 0 && h.photoSize == p->size &&
+            f.read((uint8_t*)dst, bytes) == (int)bytes;
+  f.close();
+  return ok;
+}
+
+static bool makeThumb(const PhotoInfo* p, uint16_t* dst, volatile bool* abortFlag) {
+  if (loadThumb(p, dst)) return true;
+  char path[NAME_LEN + 24];
+  photoPath(p->name, path, sizeof(path));
+  memset(dst, 0, (size_t)THUMB_W * THUMB_H * 2);
+  if (!renderPhotoInto(path, dst, THUMB_W, 0, 0, THUMB_W, THUMB_H, FIT_FILL, abortFlag)) return false;
+  thumbPath(p->name, path, sizeof(path));
+  File f = SD.open(path, FILE_WRITE);
+  if (f) {
+    ThumbHeader h; memcpy(h.magic, "PFT1", 4); h.photoSize = p->size;
+    f.write((const uint8_t*)&h, sizeof(h));
+    f.write((const uint8_t*)dst, (size_t)THUMB_W * THUMB_H * 2);
+    f.close();
+  }
+  return true;
+}
+
+// =====================================================================
+//  LIBRARY SCAN  (background task)
+// =====================================================================
+
+static void workerRunPending();
+
+static void saveIndex(const PhotoInfo* table, int count) {
+  SD.remove(INDEX_FILE ".tmp");
+  File f = SD.open(INDEX_FILE ".tmp", FILE_WRITE);
+  if (!f) return;
+  IndexHeader h; memcpy(h.magic, "PFIX", 4);
+  h.version = INDEX_VERSION; h.recordSize = sizeof(PhotoInfo); h.count = (uint32_t)count;
+  bool ok = f.write((const uint8_t*)&h, sizeof(h)) == sizeof(h);
+  const size_t bytes = (size_t)count * sizeof(PhotoInfo);
+  if (ok && bytes) ok = f.write((const uint8_t*)table, bytes) == bytes;
+  f.close();
+  if (ok) { SD.remove(INDEX_FILE); SD.rename(INDEX_FILE ".tmp", INDEX_FILE); }
+  else SD.remove(INDEX_FILE ".tmp");
+}
+
+// Loads the saved index into the active table so the first scan can reuse it.
+static void loadIndex() {
+  File f = SD.open(INDEX_FILE, FILE_READ);
+  if (!f) return;
+  IndexHeader h;
+  if (f.read((uint8_t*)&h, sizeof(h)) == (int)sizeof(h) && memcmp(h.magic, "PFIX", 4) == 0 &&
+      h.version == INDEX_VERSION && h.recordSize == sizeof(PhotoInfo) && h.count <= MAX_PHOTOS) {
+    const size_t bytes = (size_t)h.count * sizeof(PhotoInfo);
+    xSemaphoreTake(libMutex, portMAX_DELAY);
+    if (f.read((uint8_t*)libTable[libActive], bytes) == (int)bytes) {
+      for (uint32_t i = 0; i < h.count; ++i) libTable[libActive][i].name[NAME_LEN - 1] = 0;
+      libRefCount = (int)h.count;
+    }
+    xSemaphoreGive(libMutex);
+  }
+  f.close();
+}
+
+static void scanLibrary() {
+  scanRunning = true;
+  scanProgress = 0;
+  const uint32_t started = millis();
+  if (!SD.exists(PHOTO_DIR)) SD.mkdir(PHOTO_DIR);
+  if (!SD.exists(CACHE_DIR)) SD.mkdir(CACHE_DIR);
+  if (!SD.exists(THUMB_DIR)) SD.mkdir(THUMB_DIR);
+  if (!firstScanDone) loadIndex();
+
+  PhotoInfo* out = libTable[libActive ^ 1];
+  int count = 0, parsed = 0, added = 0;
+  char firstNew[NAME_LEN] = "";
+  char path[NAME_LEN + 16];
+
+  File dir = SD.open(PHOTO_DIR);
+  if (dir && dir.isDirectory()) {
+    for (File entry = dir.openNextFile(); entry; entry = dir.openNextFile()) {
+      const bool isDir = entry.isDirectory();
+      const uint32_t size = entry.size();
+      char name[NAME_LEN + 8];
+      const char* raw = entry.name();
+      const char* slash = strrchr(raw, '/');
+      strlcpy(name, slash ? slash + 1 : raw, sizeof(name));
+      entry.close();
+
+      if (isDir || name[0] == '.' || !hasJpegExtension(name)) continue;
+      if (strlen(name) >= NAME_LEN) { Serial.printf("Skipping (name too long): %s\n", name); continue; }
+      if (count >= MAX_PHOTOS) { Serial.println("Photo limit reached; the rest are ignored."); break; }
+
+      PhotoInfo* rec = &out[count];
+      bool known = false, existed = false;
+      xSemaphoreTake(libMutex, portMAX_DELAY);
+      const PhotoInfo* ref = libTable[libActive];
+      for (int i = 0; i < libRefCount; ++i) {
+        if (strcmp(ref[i].name, name) == 0) {
+          existed = true;
+          if (ref[i].size == size && ref[i].w > 0) { *rec = ref[i]; known = true; }
+          break;
+        }
+      }
+      xSemaphoreGive(libMutex);
+
+      if (!known) {
+        memset(rec, 0, sizeof(PhotoInfo));
+        strlcpy(rec->name, name, NAME_LEN);
+        rec->size = size;
+        photoPath(name, path, sizeof(path));
+        if (!readPhotoInfo(path, rec, exifScratch)) {
+          Serial.printf("Skipping (not a readable JPEG): %s\n", name);
+          continue;
+        }
+        ++parsed;
+        if (!existed) {
+          ++added;
+          if (!firstNew[0]) strlcpy(firstNew, name, NAME_LEN);
+        } else {
+          thumbPath(name, path, sizeof(path));
+          SD.remove(path);                           // file was replaced: old thumbnail is stale
+        }
+      }
+      ++count;
+      scanProgress = count;
+      workerRunPending();                             // keep photo decoding responsive
+    }
+  }
+  if (dir) dir.close();
+
+  const bool changed = parsed > 0 || count != libRefCount;
+  if (changed || !firstScanDone) saveIndex(out, count);
+
+  strlcpy(libPendingNewName, firstNew, NAME_LEN);
+  libPendingAdded = firstScanDone ? added : 0;
+  libPendingCount = count;
+  libPendingReady = true;                             // the UI task adopts it
+  Serial.printf("Library scan: %d photos (%d read, %d reused) in %lu ms\n",
+                count, parsed, count - parsed, (unsigned long)(millis() - started));
+
+  sdTotalMB = (uint32_t)(SD.totalBytes() / (1024ULL * 1024ULL));
+  sdUsedMB = (uint32_t)(SD.usedBytes() / (1024ULL * 1024ULL));
+  scanRunning = false;
+}
+
+// =====================================================================
+//  BACKGROUND WORKER
+// =====================================================================
+
+static bool runJob(Job* j) {
+  char path[NAME_LEN + 16];
+  switch (j->type) {
+    case JOB_SLIDE: {
+      memset(j->dst, 0, (size_t)SCREEN_W * SCREEN_H * 2);
+      if (j->n >= 2) {
+        // Two portraits side by side with a thin divider.
+        const int half = SCREEN_W / 2 - 2;
+        photoPath(j->p[0].name, path, sizeof(path));
+        bool a = renderPhotoInto(path, j->dst, SCREEN_W, 0, 0, half, SCREEN_H, j->fit, &jobAbort);
+        if (jobAbort) return false;
+        photoPath(j->p[1].name, path, sizeof(path));
+        bool b = renderPhotoInto(path, j->dst, SCREEN_W, SCREEN_W - half, 0, half, SCREEN_H, j->fit, &jobAbort);
+        return a || b;
+      }
+      photoPath(j->p[0].name, path, sizeof(path));
+      return renderPhotoInto(path, j->dst, SCREEN_W, 0, 0, SCREEN_W, SCREEN_H, j->fit, &jobAbort);
+    }
+    case JOB_FILE:
+      memset(j->dst, 0, (size_t)SCREEN_W * SCREEN_H * 2);
+      return renderPhotoInto(j->path, j->dst, SCREEN_W, 0, 0, SCREEN_W, SCREEN_H, j->fit, &jobAbort);
+    case JOB_THUMBS:
+      for (int i = 0; i < j->n; ++i) {
+        if (jobAbort) return false;
+        const bool ok = makeThumb(&j->p[i], thumbPx[i], &jobAbort);
+        xSemaphoreTake(jobMutex, portMAX_DELAY);
+        if (!jobAbort) thumbReadyMask = thumbReadyMask | ((ok ? 1u : 0x100u) << i);
+        xSemaphoreGive(jobMutex);
+      }
+      return true;
+    default:
+      return false;
+  }
+}
+
+static void workerRunPending() {
+  while (jobPending) {
+    xSemaphoreTake(jobMutex, portMAX_DELAY);
+    jobCur = jobNext;
+    jobPending = false;
+    jobAbort = false;
+    xSemaphoreGive(jobMutex);
+
+    const bool ok = runJob(&jobCur);
+
+    xSemaphoreTake(jobMutex, portMAX_DELAY);
+    if (!jobAbort) { jobDoneOk = ok; jobDoneId = jobCur.id; }
+    xSemaphoreGive(jobMutex);
+  }
+}
+
+static void workerMain(void* arg) {
+  (void)arg;
+  for (;;) {
+    workerRunPending();
+    if (scanRequested && !libPendingReady && sdReady) {
+      scanRequested = false;
+      scanLibrary();
+      firstScanDone = true;
+      continue;
+    }
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+  }
+}
+
+// Queue a job for the worker. A newer job always replaces an older one.
+static uint32_t postJob(Job* j) {
+  xSemaphoreTake(jobMutex, portMAX_DELAY);
+  j->id = ++jobSeq;
+  jobNext = *j;
+  if (j->type == JOB_THUMBS) thumbReadyMask = 0;
+  jobPending = true;
+  jobAbort = true;                                    // stop whatever is running
+  xSemaphoreGive(jobMutex);
+  if (workerTask) xTaskNotifyGive(workerTask);
+  return j->id;
+}
+
+static bool jobFinished(uint32_t id) { return id != 0 && jobDoneId == id; }
+
+static void requestScan() {
+  scanRequested = true;
+  if (workerTask) xTaskNotifyGive(workerTask);
+}
+
+// =====================================================================
+//  SLIDE ORDER
+// =====================================================================
+
+static inline PhotoInfo* photoAt(int i) { return &libTable[libActive][i]; }
+
+static int compareOldest(const void* a, const void* b) {
+  const PhotoInfo* pa = photoAt(*(const int16_t*)a);
+  const PhotoInfo* pb = photoAt(*(const int16_t*)b);
+  const bool da = pa->flags & PHOTO_HAS_DATE, db = pb->flags & PHOTO_HAS_DATE;
+  if (da != db) return da ? -1 : 1;                   // dated photos first
+  if (da) { int c = strcmp(pa->date, pb->date); if (c) return c; }
+  return strcasecmp(pa->name, pb->name);
+}
+
+static int compareNewest(const void* a, const void* b) {
+  const PhotoInfo* pa = photoAt(*(const int16_t*)a);
+  const PhotoInfo* pb = photoAt(*(const int16_t*)b);
+  const bool da = pa->flags & PHOTO_HAS_DATE, db = pb->flags & PHOTO_HAS_DATE;
+  if (da != db) return da ? -1 : 1;
+  if (da) { int c = strcmp(pb->date, pa->date); if (c) return c; }
+  return strcasecmp(pa->name, pb->name);
+}
+
+static void buildOrder() {
+  for (int i = 0; i < libCount; ++i) { photoOrder[i] = (int16_t)i; libView[i] = (int16_t)i; }
+  if (libCount > 1) qsort(libView, libCount, sizeof(int16_t), compareNewest);
+  if (libCount < 2) return;
+  if (cfg[S_ORDER] == ORDER_SHUFFLE) {
+    for (int i = libCount - 1; i > 0; --i) {
+      const int j = (int)(esp_random() % (uint32_t)(i + 1));
+      const int16_t t = photoOrder[i]; photoOrder[i] = photoOrder[j]; photoOrder[j] = t;
+    }
+  } else {
+    qsort(photoOrder, libCount, sizeof(int16_t),
+          cfg[S_ORDER] == ORDER_OLDEST ? compareOldest : compareNewest);
+  }
+}
+
+// Landscape photos are shown alone. A run of portraits is shown two at a
+// time, replacing one side per step: A+B, C+B, C+D, E+D ...
+static void buildSlides() {
+  slideCount = 0;
+  int i = 0;
+  while (i < libCount) {
+    if (!cfg[S_PAIRS] || !photoIsPortrait(photoAt(photoOrder[i]))) {
+      slides[slideCount].a = photoOrder[i]; slides[slideCount].b = -1; ++slideCount; ++i;
+      continue;
+    }
+    const int runStart = i;
+    while (i < libCount && photoIsPortrait(photoAt(photoOrder[i]))) ++i;
+    const int runLength = i - runStart;
+    if (runLength == 1) {
+      slides[slideCount].a = photoOrder[runStart]; slides[slideCount].b = -1; ++slideCount;
+      continue;
+    }
+    int16_t left = photoOrder[runStart], right = photoOrder[runStart + 1];
+    slides[slideCount].a = left; slides[slideCount].b = right; ++slideCount;
+    for (int p = runStart + 2; p < runStart + runLength; ++p) {
+      if (((p - runStart) & 1) == 0) left = photoOrder[p]; else right = photoOrder[p];
+      slides[slideCount].a = left; slides[slideCount].b = right; ++slideCount;
+    }
+  }
+}
+
+static int findPhotoByName(const char* name) {
+  for (int i = 0; i < libCount; ++i) if (strcmp(photoAt(i)->name, name) == 0) return i;
+  return -1;
+}
+
+static int findSlideWithPhoto(int photo) {
+  for (int i = 0; i < slideCount; ++i) if (slides[i].a == photo) return i;
+  for (int i = 0; i < slideCount; ++i) if (slides[i].b == photo) return i;
+  return -1;
+}
+
+// Rebuild the play order and work out where the picture on screen now sits.
+static void rebuildShow() {
+  buildOrder();
+  buildSlides();
+  curSlide = -1;
+  nextReady = -1; preloadSlide = -1;
+  if (!shownValid) return;
+  const int a = findPhotoByName(shownA.name);
+  if (a < 0) { needFreshSlide = true; return; }
+  const int b = shownPair ? findPhotoByName(shownB.name) : -1;
+  for (int i = 0; i < slideCount; ++i) {
+    if (slides[i].a == a && slides[i].b == b) { curSlide = i; break; }
+  }
+  if (curSlide < 0) curSlide = findSlideWithPhoto(a);
+  if (curSlide >= 0) shownPos = curSlide + 1;
+}
+
+static int nextSlideIndex() { return (curSlide < 0 || curSlide + 1 >= slideCount) ? 0 : curSlide + 1; }
+static int prevSlideIndex() { return (curSlide <= 0) ? slideCount - 1 : curSlide - 1; }
+
+// =====================================================================
+//  DRAWING TOOLKIT
+// =====================================================================
+
+static const uint32_t C_BG      = 0xEFEADCu;   // warm cream page
+static const uint32_t C_CARD    = 0xFFFAEFu;   // ivory cards
+static const uint32_t C_FOREST  = 0x143A2Bu;   // deep green
+static const uint32_t C_FOREST2 = 0x245640u;
+static const uint32_t C_GOLD    = 0xCA9C3Du;
+static const uint32_t C_GOLD_LT = 0xEBDAB0u;
+static const uint32_t C_INK     = 0x1E2A22u;
+static const uint32_t C_MUTED   = 0x5E655Au;
+static const uint32_t C_LINE    = 0xD9D1BDu;
+static const uint32_t C_DANGER  = 0x9A3B26u;   // cherry wood
+static const uint32_t C_WHITE   = 0xFFFFFFu;
+static const uint32_t C_BLACK   = 0x000000u;
+static const uint32_t C_NIGHT   = 0x0E1A14u;   // behind photos
+
+#define F_SM  (&fonts::FreeSans9pt7b)
+#define F_SMB (&fonts::FreeSansBold9pt7b)
+#define F_MD  (&fonts::FreeSans12pt7b)
+#define F_MDB (&fonts::FreeSansBold12pt7b)
+#define F_LG  (&fonts::FreeSansBold18pt7b)
+#define F_XL  (&fonts::FreeSansBold24pt7b)
+
+static void redraw();
+static void showToast(const char* message);
+
+static void text(const char* s, int x, int y, const lgfx::IFont* font, uint32_t color, lgfx::textdatum_t datum) {
+  canvas.setFont(font);
+  canvas.setTextSize(1);
+  canvas.setTextDatum(datum);
+  canvas.setTextColor(color);
+  canvas.drawString(s, x, y);
+}
+
+static int textWidth(const char* s, const lgfx::IFont* font) {
+  canvas.setFont(font);
+  canvas.setTextSize(1);
+  return canvas.textWidth(s);
+}
+
+// Draw text, shortening it with "..." when it is wider than maxW.
+static void textFit(const char* s, int x, int y, int maxW, const lgfx::IFont* font, uint32_t color, lgfx::textdatum_t datum) {
+  if (textWidth(s, font) <= maxW) { text(s, x, y, font, color, datum); return; }
+  char buf[100];
+  size_t n = strlen(s);
+  if (n > sizeof(buf) - 4) n = sizeof(buf) - 4;
+  while (n > 1) {
+    memcpy(buf, s, n); strcpy(buf + n, "...");
+    if (textWidth(buf, font) <= maxW) break;
+    --n;
+  }
+  text(buf, x, y, font, color, datum);
+}
+
+// Translucent rounded rectangle (used for scrims, toasts and press feedback).
+static void alphaRoundRect(int x, int y, int w, int h, int r, uint8_t alpha, uint32_t color) {
+  if (w <= 0 || h <= 0) return;
+  if (r > w / 2) r = w / 2;
+  if (r > h / 2) r = h / 2;
+  for (int i = 0; i < r; ++i) {
+    const float dy = r - i - 0.5f;
+    const int inset = r - (int)(sqrtf((float)r * r - dy * dy) + 0.5f);
+    canvas.fillRectAlpha(x + inset, y + i, w - 2 * inset, 1, alpha, color);
+    canvas.fillRectAlpha(x + inset, y + h - 1 - i, w - 2 * inset, 1, alpha, color);
+  }
+  if (h - 2 * r > 0) canvas.fillRectAlpha(x, y + r, w, h - 2 * r, alpha, color);
+}
+
+// Vertical gradient of darkness from alpha0 (at y0) to alpha1 (at y1).
+static void scrim(int y0, int y1, int alpha0, int alpha1) {
+  const int step = 4;
+  for (int y = y0; y < y1; y += step) {
+    const int a = alpha0 + (alpha1 - alpha0) * (y - y0) / (y1 - y0);
+    if (a > 0) canvas.fillRectAlpha(0, y, SCREEN_W, (y + step > y1) ? (y1 - y) : step, (uint8_t)a, C_BLACK);
+  }
+}
+
+static void addHit(int x, int y, int w, int h, uint8_t act, int arg, int radius) {
+  if (hitCount >= MAX_HITS) return;
+  Hit& t = hits[hitCount++];
+  t.x = (int16_t)x; t.y = (int16_t)y; t.w = (int16_t)w; t.h = (int16_t)h;
+  t.act = act; t.arg = (int16_t)arg; t.radius = (uint8_t)radius;
+}
+
+static void pill(int x, int y, int w, int h, const char* label, uint32_t fill, uint32_t ink,
+                 const lgfx::IFont* font, uint8_t act, int arg) {
+  canvas.fillSmoothRoundRect(x, y, w, h, h / 2, fill);
+  text(label, x + w / 2, y + h / 2, font, ink, MC_DATUM);
+  if (act != ACT_NONE) addHit(x, y, w, h, act, arg, h / 2);
+}
+
+// Filled triangle with smoothed edges.
+static void smoothTriangle(int x0, int y0, int x1, int y1, int x2, int y2, uint32_t color) {
+  canvas.fillTriangle(x0, y0, x1, y1, x2, y2, color);
+  canvas.drawWideLine(x0, y0, x1, y1, 1.2f, color);
+  canvas.drawWideLine(x1, y1, x2, y2, 1.2f, color);
+  canvas.drawWideLine(x2, y2, x0, y0, 1.2f, color);
+}
+
+static void iconPlay(int cx, int cy, int s, uint32_t color)  { smoothTriangle(cx - s * 2 / 5, cy - s / 2, cx - s * 2 / 5, cy + s / 2, cx + s / 2, cy, color); }
+static void iconPause(int cx, int cy, int s, uint32_t color) {
+  const int bw = s / 3;
+  canvas.fillSmoothRoundRect(cx - bw - bw / 2, cy - s / 2, bw, s, 3, color);
+  canvas.fillSmoothRoundRect(cx + bw / 2, cy - s / 2, bw, s, 3, color);
+}
+static void iconSkip(int cx, int cy, int s, bool forward, uint32_t color) {
+  const int d = forward ? 1 : -1;
+  smoothTriangle(cx - d * s / 2, cy - s / 2, cx - d * s / 2, cy + s / 2, cx + d * s / 4, cy, color);
+  canvas.fillSmoothRoundRect(cx + d * s / 2 - (forward ? 6 : 0), cy - s / 2, 6, s, 2, color);
+}
+
+static void signalBars(int x, int y, int rssi, uint32_t on, uint32_t off) {
+  const int level = rssi > -55 ? 4 : rssi > -67 ? 3 : rssi > -78 ? 2 : 1;
+  for (int i = 0; i < 4; ++i) {
+    const int h = 6 + i * 5;
+    canvas.fillRoundRect(x + i * 8, y + 21 - h, 5, h, 1, i < level ? on : off);
+  }
+}
+
+static void drawToast() {
+  if (!toastText[0] || (int32_t)(toastUntil - millis()) <= 0) return;
+  const int w = textWidth(toastText, F_MDB) + 56;
+  const int x = (SCREEN_W - w) / 2, y = (screen == SCR_SLIDESHOW || screen == SCR_PREVIEW) ? 96 : 414;
+  alphaRoundRect(x, y, w, 50, 25, 225, C_BLACK);
+  text(toastText, SCREEN_W / 2, y + 25, F_MDB, C_WHITE, MC_DATUM);
+}
+
+static void pageHeader(const char* title, const char* backLabel) {
+  canvas.fillRect(0, 0, SCREEN_W, 68, C_FOREST);
+  canvas.fillRect(0, 68, SCREEN_W, 3, C_GOLD);
+  pill(16, 12, 132, 44, backLabel, C_FOREST2, C_CARD, F_SMB, ACT_BACK, 0);
+  text(title, 172, 34, F_LG, C_CARD, ML_DATUM);
+}
+
+// =====================================================================
+//  TEXT FORMATTING
+// =====================================================================
+
+static const char* const MONTHS[12] = { "January", "February", "March", "April", "May", "June", "July",
+                                        "August", "September", "October", "November", "December" };
+
+static void formatHour(int h24, char* out, size_t n) {
+  const int h = h24 % 12 == 0 ? 12 : h24 % 12;
+  snprintf(out, n, "%d %s", h, h24 < 12 ? "AM" : "PM");
+}
+
+static void formatPhotoDate(const PhotoInfo* p, char* out, size_t n, bool withTime) {
+  out[0] = 0;
+  if (!(p->flags & PHOTO_HAS_DATE)) return;
+  const int year = atoi(p->date), month = atoi(p->date + 5), day = atoi(p->date + 8);
+  const int hour = atoi(p->date + 11), minute = atoi(p->date + 14);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return;
+  if (withTime) {
+    snprintf(out, n, "%s %d, %d  %d:%02d %s", MONTHS[month - 1], day, year,
+             hour % 12 == 0 ? 12 : hour % 12, minute, hour < 12 ? "AM" : "PM");
+  } else {
+    snprintf(out, n, "%s %d, %d", MONTHS[month - 1], day, year);
+  }
+}
+
+static void formatCaption(const PhotoInfo* p, char* out, size_t n, bool withPlace) {
+  formatPhotoDate(p, out, n, true);
+  if (withPlace && (p->flags & PHOTO_HAS_GPS)) {
+    const size_t used = strlen(out);
+    snprintf(out + used, n - used, "%s%.4f %c, %.4f %c", used ? "   |   " : "",
+             fabsf(p->lat), p->lat < 0 ? 'S' : 'N', fabsf(p->lon), p->lon < 0 ? 'W' : 'E');
+  }
+}
+
+static bool clockText(char* out, size_t n) {
+  struct tm t;
+  if (!getLocalTime(&t, 0)) return false;
+  snprintf(out, n, "%d:%02d %s", t.tm_hour % 12 == 0 ? 12 : t.tm_hour % 12, t.tm_min, t.tm_hour < 12 ? "AM" : "PM");
+  return true;
+}
+
+static void frameAddress(char* out, size_t n) { snprintf(out, n, "http://%s", ipText); }
+
+// =====================================================================
+//  SCREEN: SLIDESHOW
+// =====================================================================
+
+// Caption and clock that sit on the photo all the time.
+static void drawPhotoFurniture(bool withCaption) {
+  char clock[16] = "";
+  const bool showClock = cfg[S_CLOCK] && clockText(clock, sizeof(clock));
+  char capA[96] = "", capB[96] = "";
+  if (withCaption && cfg[S_CAPTION] && shownValid) {
+    formatCaption(&shownA, capA, sizeof(capA), !shownPair);
+    if (shownPair) formatCaption(&shownB, capB, sizeof(capB), false);
+  }
+  if (!showClock && !capA[0] && !capB[0]) return;
+  scrim(SCREEN_H - 84, SCREEN_H, 0, 170);
+  const int clockW = showClock ? textWidth(clock, F_LG) + 40 : 0;
+  if (shownPair) {
+    if (capA[0]) textFit(capA, 20, SCREEN_H - 26, SCREEN_W / 2 - 40, F_SMB, C_WHITE, ML_DATUM);
+    if (capB[0]) textFit(capB, SCREEN_W / 2 + 20, SCREEN_H - 26, SCREEN_W / 2 - 40 - clockW, F_SMB, C_WHITE, ML_DATUM);
+  } else if (capA[0]) {
+    textFit(capA, 22, SCREEN_H - 26, SCREEN_W - 44 - clockW, F_MD, C_WHITE, ML_DATUM);
+  }
+  if (showClock) text(clock, SCREEN_W - 22, SCREEN_H - 30, F_LG, C_WHITE, MR_DATUM);
+}
+
+// The controls that appear when the photo is touched.
+static void drawControls() {
+  scrim(0, 120, 200, 0);
+  scrim(SCREEN_H - 150, SCREEN_H, 0, 215);
+
+  char line[96];
+  if (slideCount > 0 && shownPos > 0) snprintf(line, sizeof(line), "%d of %d", shownPos, slideCount);
+  else snprintf(line, sizeof(line), "%d photos", libCount);
+  text(line, 24, 30, F_MDB, C_WHITE, ML_DATUM);
+  if (shownValid) {
+    formatCaption(&shownA, line, sizeof(line), true);
+    if (!line[0]) strlcpy(line, shownA.name, sizeof(line));
+    textFit(line, 24, 60, 300, F_SM, C_GOLD_LT, ML_DATUM);
+  }
+
+  pill(338, 16, 150, 50, "Add Photos", C_GOLD, C_INK, F_SMB, ACT_OPEN_ADD, 0);
+  pill(500, 16, 130, 50, "Library", C_CARD, C_FOREST, F_SMB, ACT_OPEN_LIBRARY, 0);
+  pill(642, 16, 134, 50, "Settings", C_CARD, C_FOREST, F_SMB, ACT_OPEN_SETTINGS, 0);
+
+  const int cy = SCREEN_H - 66;
+  canvas.fillSmoothCircle(268, cy, 36, C_CARD);
+  iconSkip(268, cy, 26, false, C_FOREST);
+  addHit(268 - 36, cy - 36, 72, 72, ACT_PREV, 0, 36);
+
+  canvas.fillSmoothCircle(400, cy, 46, C_GOLD);
+  if (slideshowPaused) iconPlay(403, cy, 36, C_INK); else iconPause(400, cy, 32, C_INK);
+  addHit(400 - 46, cy - 46, 92, 92, ACT_PLAY, 0, 46);
+
+  canvas.fillSmoothCircle(532, cy, 36, C_CARD);
+  iconSkip(532, cy, 26, true, C_FOREST);
+  addHit(532 - 36, cy - 36, 72, 72, ACT_NEXT, 0, 36);
+
+  text(slideshowPaused ? "Paused" : "Playing", 24, cy - 12, F_MDB, C_WHITE, ML_DATUM);
+  snprintf(line, sizeof(line), "Every %s", INTERVAL_LABELS[cfg[S_INTERVAL]]);
+  text(slideshowPaused ? "Tap play to continue" : line, 24, cy + 14, F_SM, C_GOLD_LT, ML_DATUM);
+  char clock[16];
+  if (clockText(clock, sizeof(clock))) text(clock, SCREEN_W - 24, cy, F_LG, C_WHITE, MR_DATUM);
+}
+
+// What the frame shows when there is no photo on screen yet.
+static void drawIdleScreen() {
+  canvas.fillScreen(C_FOREST);
+  canvas.fillRect(0, 0, SCREEN_W, 6, C_GOLD);
+  text("PHOTO FRAME", SCREEN_W / 2, 70, F_XL, C_CARD, MC_DATUM);
+  text("Your family. Your moments. Always in view.", SCREEN_W / 2, 112, F_SM, C_GOLD_LT, MC_DATUM);
+
+  char line[96];
+  if (!sdReady) {
+    text("No memory card found", SCREEN_W / 2, 220, F_LG, C_CARD, MC_DATUM);
+    text("Insert the SD card, then restart the frame.", SCREEN_W / 2, 262, F_MD, C_GOLD_LT, MC_DATUM);
+    pill(310, 320, 180, 56, "Restart", C_GOLD, C_INK, F_MDB, ACT_RESTART, 0);
+  } else if (!firstScanDone || libPendingReady || (scanRunning && libCount == 0)) {
+    text("Getting your photos ready", SCREEN_W / 2, 220, F_LG, C_CARD, MC_DATUM);
+    if (scanProgress > 0) snprintf(line, sizeof(line), "%d found so far", (int)scanProgress);
+    else strlcpy(line, "Reading the memory card", sizeof(line));
+    text(line, SCREEN_W / 2, 262, F_MD, C_GOLD_LT, MC_DATUM);
+  } else if (libCount == 0) {
+    text("Add your first photos", SCREEN_W / 2, 200, F_LG, C_CARD, MC_DATUM);
+    if (wifiState == WIFI_ST_CONNECTED) {
+      text("Send them straight from your phone or computer.", SCREEN_W / 2, 242, F_MD, C_GOLD_LT, MC_DATUM);
+      pill(280, 300, 240, 60, "Show me how", C_GOLD, C_INK, F_MDB, ACT_OPEN_ADD, 0);
+    } else {
+      text("First connect the frame to your Wi-Fi.", SCREEN_W / 2, 242, F_MD, C_GOLD_LT, MC_DATUM);
+      pill(280, 300, 240, 60, "Set up Wi-Fi", C_GOLD, C_INK, F_MDB, ACT_WIFI_OPEN, 0);
+    }
+    text("You can also copy pictures into the \"photos\" folder on the memory card.",
+         SCREEN_W / 2, 400, F_SM, C_GOLD_LT, MC_DATUM);
+  } else {
+    text("Opening your photos", SCREEN_W / 2, 230, F_LG, C_CARD, MC_DATUM);
+  }
+  if (firstScanDone) pill(642, 414, 134, 46, "Settings", C_FOREST2, C_CARD, F_SMB, ACT_OPEN_SETTINGS, 0);
+}
+
+static void drawSlideshowScreen() {
+  hitCount = 0;
+  if (!shownValid) { drawIdleScreen(); drawToast(); return; }
+  memcpy(canvasPx, slideCur, (size_t)SCREEN_W * SCREEN_H * 2);
+  if (overlayVisible) {
+    drawControls();
+  } else {
+    drawPhotoFurniture(true);
+    if (slideshowPaused) {
+      alphaRoundRect(18, 18, 118, 40, 20, 170, C_BLACK);
+      iconPause(42, 38, 16, C_WHITE);
+      text("Paused", 60, 38, F_SMB, C_WHITE, ML_DATUM);
+    }
+  }
+  drawToast();
+}
+
+// =====================================================================
+//  SCREEN: LIBRARY
+// =====================================================================
+
+static const int GRID_X = 24, GRID_Y = 92, GRID_GAP_X = 16, GRID_GAP_Y = 18;
+
+static int galleryPages() { return libCount == 0 ? 1 : (libCount + THUMBS_PER_PAGE - 1) / THUMBS_PER_PAGE; }
+
+static void thumbCellRect(int i, int* x, int* y) {
+  *x = GRID_X + (i % 4) * (THUMB_W + GRID_GAP_X);
+  *y = GRID_Y + (i / 4) * (THUMB_H + GRID_GAP_Y);
+}
+
+static void drawThumbCell(int i) {
+  const int photo = galleryPage * THUMBS_PER_PAGE + i;
+  if (photo >= libCount) return;
+  int x, y; thumbCellRect(i, &x, &y);
+  canvas.fillRoundRect(x - 4, y - 3, THUMB_W + 8, THUMB_H + 9, 6, C_LINE);       // soft shadow
+  canvas.fillRoundRect(x - 4, y - 4, THUMB_W + 8, THUMB_H + 8, 6, C_CARD);
+  if (galleryMaskShown & (1u << i)) {
+    canvas.setSwapBytes(false);
+    canvas.pushImage(x, y, THUMB_W, THUMB_H, thumbPx[i]);
+  } else {
+    canvas.fillRect(x, y, THUMB_W, THUMB_H, C_LINE);
+    const bool failed = galleryMaskShown & (0x100u << i);
+    text(failed ? "Cannot open" : "Loading", x + THUMB_W / 2, y + THUMB_H / 2, F_SM, C_MUTED, MC_DATUM);
+  }
+}
+
+static void drawLibraryScreen() {
+  hitCount = 0;
+  canvas.fillScreen(C_BG);
+  pageHeader("Photo Library", "<  Back");
+  char line[64];
+  snprintf(line, sizeof(line), libCount == 1 ? "%d photo" : "%d photos", libCount);
+  text(line, 452, 36, F_MD, C_GOLD_LT, ML_DATUM);
+  pill(626, 12, 158, 44, "Add Photos", C_GOLD, C_INK, F_SMB, ACT_OPEN_ADD, 0);
+
+  if (libCount == 0) {
+    canvas.fillSmoothRoundRect(120, 150, 560, 200, 18, C_CARD);
+    text("No photos yet", SCREEN_W / 2, 215, F_LG, C_FOREST, MC_DATUM);
+    text("Tap Add Photos to send pictures from your phone.", SCREEN_W / 2, 262, F_MD, C_MUTED, MC_DATUM);
+    drawToast();
+    return;
+  }
+
+  for (int i = 0; i < THUMBS_PER_PAGE; ++i) {
+    const int photo = galleryPage * THUMBS_PER_PAGE + i;
+    if (photo >= libCount) break;
+    drawThumbCell(i);
+    int x, y; thumbCellRect(i, &x, &y);
+    addHit(x - 4, y - 4, THUMB_W + 8, THUMB_H + 8, ACT_THUMB, i, 6);
+  }
+
+  const int pages = galleryPages();
+  snprintf(line, sizeof(line), "Page %d of %d", galleryPage + 1, pages);
+  text(line, SCREEN_W / 2, 436, F_MDB, C_INK, MC_DATUM);
+  if (pages > 1) {
+    text("Swipe or use the arrows to see more", SCREEN_W / 2, 462, F_SM, C_MUTED, MC_DATUM);
+    if (galleryPage > 0) pill(24, 410, 170, 52, "<  Earlier", C_FOREST, C_CARD, F_SMB, ACT_PAGE_PREV, 0);
+    if (galleryPage + 1 < pages) pill(606, 410, 170, 52, "More  >", C_FOREST, C_CARD, F_SMB, ACT_PAGE_NEXT, 0);
+  }
+  drawToast();
+}
+
+static void drawPreviewScreen() {
+  hitCount = 0;
+  if (previewReady) memcpy(canvasPx, slideNext, (size_t)SCREEN_W * SCREEN_H * 2);
+  else {
+    canvas.fillScreen(C_NIGHT);
+    text(previewFailed ? "This photo could not be opened." : "Opening photo", SCREEN_W / 2,
+         previewFailed ? 240 : 350, F_MD, C_GOLD_LT, MC_DATUM);
+  }
+  scrim(0, 110, 200, 0);
+  scrim(SCREEN_H - 120, SCREEN_H, 0, 215);
+  pill(16, 14, 150, 48, "<  Library", C_CARD, C_FOREST, F_SMB, ACT_BACK, 0);
+
+  if (previewPhoto >= 0 && previewPhoto < libCount) {
+    const PhotoInfo* p = photoAt(libView[previewPhoto]);
+    char line[96];
+    formatCaption(p, line, sizeof(line), true);
+    textFit(p->name, SCREEN_W - 24, line[0] ? 28 : 38, 560, F_MDB, C_WHITE, MR_DATUM);
+    if (line[0]) textFit(line, SCREEN_W - 24, 56, 560, F_SM, C_GOLD_LT, MR_DATUM);
+    snprintf(line, sizeof(line), "%d of %d", previewPhoto + 1, libCount);
+    text(line, SCREEN_W / 2, SCREEN_H - 44, F_MDB, C_WHITE, MC_DATUM);
+  }
+  pill(24, SCREEN_H - 72, 160, 54, "Delete", C_DANGER, C_WHITE, F_MDB, ACT_DELETE, 0);
+  pill(SCREEN_W - 264, SCREEN_H - 72, 240, 54, "Show on frame", C_GOLD, C_INK, F_MDB, ACT_SHOW_IN_SHOW, 0);
+
+  if (confirmOpen) {
+    hitCount = 0;
+    canvas.fillRectAlpha(0, 0, SCREEN_W, SCREEN_H, 150, C_BLACK);
+    canvas.fillSmoothRoundRect(140, 120, 520, 240, 22, C_CARD);
+    text("Delete this photo?", SCREEN_W / 2, 178, F_LG, C_INK, MC_DATUM);
+    text("It will be removed from the frame for good.", SCREEN_W / 2, 222, F_MD, C_MUTED, MC_DATUM);
+    pill(176, 270, 210, 60, "Keep it", C_LINE, C_INK, F_MDB, ACT_CONFIRM_NO, 0);
+    pill(414, 270, 210, 60, "Delete", C_DANGER, C_WHITE, F_MDB, ACT_CONFIRM_YES, 0);
+  }
+  drawToast();
+}
+
+// =====================================================================
+//  SCREEN: ADD PHOTOS (QR code)
+// =====================================================================
+
+static void drawAddScreen() {
+  hitCount = 0;
+  canvas.fillScreen(C_BG);
+  pageHeader("Add Photos", "<  Back");
+
+  if (wifiState != WIFI_ST_CONNECTED || !webStarted) {
+    canvas.fillSmoothRoundRect(110, 130, 580, 250, 20, C_CARD);
+    char line[96];
+    if (wifiState == WIFI_ST_CONNECTING) {
+      text("Connecting to Wi-Fi", SCREEN_W / 2, 195, F_LG, C_FOREST, MC_DATUM);
+      snprintf(line, sizeof(line), "Joining %s ...", wifiSsid);
+      textFit(line, SCREEN_W / 2, 240, 520, F_MD, C_MUTED, MC_DATUM);
+    } else {
+      text("Wi-Fi is not connected", SCREEN_W / 2, 195, F_LG, C_FOREST, MC_DATUM);
+      text("Photos are sent to the frame over your home Wi-Fi.", SCREEN_W / 2, 240, F_MD, C_MUTED, MC_DATUM);
+    }
+    pill(280, 292, 240, 58, "Set up Wi-Fi", C_FOREST, C_CARD, F_MDB, ACT_WIFI_OPEN, 0);
+    drawToast();
+    return;
+  }
+
+  char url[48];
+  frameAddress(url, sizeof(url));
+  canvas.fillSmoothRoundRect(36, 100, 300, 300, 18, C_WHITE);
+  canvas.qrcode(url, 58, 122, 256, 3);
+
+  text("Scan with your phone", 372, 122, F_LG, C_FOREST, ML_DATUM);
+  char line[96];
+  text("1.  Put your phone on this Wi-Fi:", 372, 162, F_MD, C_INK, ML_DATUM);
+  textFit(wifiSsid, 408, 190, 360, F_MDB, C_FOREST, ML_DATUM);
+  text("2.  Point its camera at the code", 372, 222, F_MD, C_INK, ML_DATUM);
+  text("3.  Tap the link and pick photos", 372, 252, F_MD, C_INK, ML_DATUM);
+
+  canvas.fillSmoothRoundRect(372, 284, 396, 116, 14, C_CARD);
+  text("Or type this into any web browser:", 392, 306, F_SM, C_MUTED, ML_DATUM);
+  text("http://" FRAME_HOSTNAME ".local", 392, 338, F_MDB, C_FOREST, ML_DATUM);
+  snprintf(line, sizeof(line), "or  %s", url);
+  text(line, 392, 372, F_MD, C_INK, ML_DATUM);
+
+  text("New photos appear on the frame a few seconds after they are sent.", SCREEN_W / 2, 440, F_SM, C_MUTED, MC_DATUM);
+  drawToast();
+}
+
+// =====================================================================
+//  SCREEN: SETTINGS
+// =====================================================================
+
+static const int ROW_X = 222, ROW_RIGHT = 776, ROW_H = 66, ROW_Y0 = 80;
+
+static void rowLabel(int row, const char* title, const char* hint) {
+  const int y = ROW_Y0 + row * ROW_H;
+  if (row > 0) canvas.fillRect(ROW_X, y, ROW_RIGHT - ROW_X, 1, C_LINE);
+  if (hint) {
+    text(title, ROW_X, y + 23, F_MDB, C_INK, ML_DATUM);
+    text(hint, ROW_X, y + 47, F_SM, C_MUTED, ML_DATUM);
+  } else {
+    text(title, ROW_X, y + ROW_H / 2, F_MDB, C_INK, ML_DATUM);
+  }
+}
+
+static void rowSegments(int row, SettingId id, const char* a, const char* b, const char* c) {
+  const char* labels[3] = { a, b, c };
+  const int n = c ? 3 : 2;
+  const int segW = 116, h = 44;
+  const int w = segW * n, x = ROW_RIGHT - w, y = ROW_Y0 + row * ROW_H + (ROW_H - h) / 2;
+  canvas.fillSmoothRoundRect(x, y, w, h, h / 2, C_LINE);
+  for (int i = 0; i < n; ++i) {
+    const bool on = cfg[id] == i;
+    if (on) canvas.fillSmoothRoundRect(x + i * segW + 3, y + 3, segW - 6, h - 6, (h - 6) / 2, C_FOREST);
+    text(labels[i], x + i * segW + segW / 2, y + h / 2, F_SMB, on ? C_CARD : C_INK, MC_DATUM);
+    addHit(x + i * segW + 3, y + 3, segW - 6, h - 6, ACT_SEG, id * 8 + i, (h - 6) / 2);
+  }
+}
+
+static void rowStepper(int row, SettingId id, const char* value) {
+  const int h = 46, w = 300, x = ROW_RIGHT - w, y = ROW_Y0 + row * ROW_H + (ROW_H - h) / 2;
+  canvas.fillSmoothRoundRect(x, y, w, h, h / 2, C_CARD);
+  const bool canDown = cfg[id] > SETTINGS[id].lo, canUp = cfg[id] < SETTINGS[id].hi;
+  canvas.fillSmoothCircle(x + h / 2, y + h / 2, h / 2 - 3, canDown ? C_FOREST : C_LINE);
+  canvas.fillRect(x + h / 2 - 8, y + h / 2 - 2, 16, 4, C_CARD);
+  canvas.fillSmoothCircle(x + w - h / 2 - 1, y + h / 2, h / 2 - 3, canUp ? C_FOREST : C_LINE);
+  canvas.fillRect(x + w - h / 2 - 9, y + h / 2 - 2, 16, 4, C_CARD);
+  canvas.fillRect(x + w - h / 2 - 3, y + h / 2 - 8, 4, 16, C_CARD);
+  text(value, x + w / 2, y + h / 2, F_MDB, C_INK, MC_DATUM);
+  addHit(x + 3, y + 3, h - 6, h - 6, ACT_STEP, id * 2, (h - 6) / 2);
+  addHit(x + w - h + 2, y + 3, h - 6, h - 6, ACT_STEP, id * 2 + 1, (h - 6) / 2);
+}
+
+static void rowToggle(int row, SettingId id) {
+  const int w = 78, h = 42, x = ROW_RIGHT - w, y = ROW_Y0 + row * ROW_H + (ROW_H - h) / 2;
+  const bool on = cfg[id] != 0;
+  canvas.fillSmoothRoundRect(x, y, w, h, h / 2, on ? C_FOREST : C_LINE);
+  canvas.fillSmoothCircle(on ? x + w - h / 2 - 1 : x + h / 2, y + h / 2, h / 2 - 4, C_CARD);
+  text(on ? "On" : "Off", x - 14, y + h / 2, F_SMB, on ? C_FOREST : C_MUTED, MR_DATUM);
+  addHit(x, y, w, h, ACT_TOGGLE, id, h / 2);
+}
+
+static const int SLIDER_X = 250, SLIDER_W = 480, SLIDER_Y = 150;
+
+static void drawSettingsDisplayTab() {
+  text("Screen brightness", ROW_X, 104, F_MDB, C_INK, ML_DATUM);
+  char pct[12];
+  snprintf(pct, sizeof(pct), "%d%%", (cfg[S_BRIGHT] * 100 + 127) / 255);
+  text(pct, ROW_RIGHT, 104, F_MDB, C_FOREST, MR_DATUM);
+  const int knob = SLIDER_X + (cfg[S_BRIGHT] - 10) * SLIDER_W / 245;
+  canvas.fillSmoothRoundRect(SLIDER_X, SLIDER_Y - 7, SLIDER_W, 14, 7, C_LINE);
+  canvas.fillSmoothRoundRect(SLIDER_X, SLIDER_Y - 7, knob - SLIDER_X + 7, 14, 7, C_FOREST);
+  canvas.fillSmoothCircle(knob, SLIDER_Y, 19, C_FOREST);
+  canvas.fillSmoothCircle(knob, SLIDER_Y, 11, C_GOLD);
+  text("Dim", ROW_X - 4, SLIDER_Y + 34, F_SM, C_MUTED, ML_DATUM);
+  text("Bright", ROW_RIGHT, SLIDER_Y + 34, F_SM, C_MUTED, MR_DATUM);
+  addHit(ROW_X - 16, SLIDER_Y - 36, ROW_RIGHT - ROW_X + 32, 72, ACT_SLIDER, 0, 0);
+
+  char value[32];
+  rowLabel(2, "Show the time", "A small clock in the corner of each photo");
+  rowToggle(2, S_CLOCK);
+  rowLabel(3, "Time zone", nullptr);
+  rowStepper(3, S_TZ, TIMEZONES[cfg[S_TZ]].label);
+  rowLabel(4, "Rest at night", "Screen switches off overnight; touch to wake");
+  rowToggle(4, S_NIGHT);
+  if (cfg[S_NIGHT]) {
+    const int y = ROW_Y0 + 5 * ROW_H;
+    canvas.fillRect(ROW_X, y, ROW_RIGHT - ROW_X, 1, C_LINE);
+    text("Off at", ROW_X, y + ROW_H / 2, F_MDB, C_INK, ML_DATUM);
+    // two compact steppers on one row
+    for (int k = 0; k < 2; ++k) {
+      const SettingId id = k == 0 ? S_NFROM : S_NTO;
+      const int w = 190, h = 46, x = k == 0 ? 300 : ROW_RIGHT - w, yy = y + (ROW_H - h) / 2;
+      if (k == 1) text("On at", x - 14, y + ROW_H / 2, F_MDB, C_INK, MR_DATUM);
+      canvas.fillSmoothRoundRect(x, yy, w, h, h / 2, C_CARD);
+      canvas.fillSmoothCircle(x + h / 2, yy + h / 2, h / 2 - 3, C_FOREST);
+      canvas.fillRect(x + h / 2 - 8, yy + h / 2 - 2, 16, 4, C_CARD);
+      canvas.fillSmoothCircle(x + w - h / 2 - 1, yy + h / 2, h / 2 - 3, C_FOREST);
+      canvas.fillRect(x + w - h / 2 - 9, yy + h / 2 - 2, 16, 4, C_CARD);
+      canvas.fillRect(x + w - h / 2 - 3, yy + h / 2 - 8, 4, 16, C_CARD);
+      formatHour(cfg[id], value, sizeof(value));
+      text(value, x + w / 2, yy + h / 2, F_MDB, C_INK, MC_DATUM);
+      addHit(x + 3, yy + 3, h - 6, h - 6, ACT_STEP, id * 2, (h - 6) / 2);
+      addHit(x + w - h + 2, yy + 3, h - 6, h - 6, ACT_STEP, id * 2 + 1, (h - 6) / 2);
+    }
+  }
+}
+
+static void drawSettingsWifiTab() {
+  canvas.fillSmoothRoundRect(ROW_X, 92, ROW_RIGHT - ROW_X, 150, 16, C_CARD);
+  char line[96];
+  const int rssi = WiFi.RSSI();
+  if (wifiState == WIFI_ST_CONNECTED) {
+    signalBars(ROW_X + 24, 112, rssi, C_FOREST, C_LINE);
+    snprintf(line, sizeof(line), "Connected to %s", wifiSsid);
+    textFit(line, ROW_X + 70, 124, 440, F_MDB, C_FOREST, ML_DATUM);
+    text("Website for adding photos:", ROW_X + 24, 166, F_SM, C_MUTED, ML_DATUM);
+    snprintf(line, sizeof(line), "http://" FRAME_HOSTNAME ".local    or    http://%s", ipText);
+    textFit(line, ROW_X + 24, 198, 500, F_MD, C_INK, ML_DATUM);
+  } else if (wifiState == WIFI_ST_CONNECTING) {
+    snprintf(line, sizeof(line), "Connecting to %s ...", wifiSsid);
+    textFit(line, ROW_X + 24, 130, 500, F_MDB, C_FOREST, ML_DATUM);
+    text("This usually takes a few seconds.", ROW_X + 24, 170, F_MD, C_MUTED, ML_DATUM);
+  } else if (wifiState == WIFI_ST_FAILED) {
+    snprintf(line, sizeof(line), "Could not join %s", wifiSsid);
+    textFit(line, ROW_X + 24, 130, 500, F_MDB, C_DANGER, ML_DATUM);
+    text("Check the password, or move the frame closer to the router.", ROW_X + 24, 166, F_SM, C_MUTED, ML_DATUM);
+    text("The frame keeps trying in the background.", ROW_X + 24, 192, F_SM, C_MUTED, ML_DATUM);
+  } else {
+    text("Not connected", ROW_X + 24, 130, F_MDB, C_INK, ML_DATUM);
+    text("Join your home Wi-Fi to add photos from a phone.", ROW_X + 24, 170, F_SM, C_MUTED, ML_DATUM);
+  }
+  pill(ROW_X, 268, 270, 58, wifiSsid[0] ? "Change network" : "Choose network", C_FOREST, C_CARD, F_MDB, ACT_WIFI_OPEN, 0);
+  if (wifiState == WIFI_ST_CONNECTED) pill(ROW_X + 286, 268, 268, 58, "Show QR code", C_GOLD, C_INK, F_MDB, ACT_OPEN_ADD, 0);
+  if (wifiSsid[0]) pill(ROW_X, 346, 270, 50, "Forget this network", C_LINE, C_INK, F_SMB, ACT_WIFI_FORGET, 0);
+}
+
+static void drawSettingsAboutTab() {
+  char line[96];
+  int y = 104;
+  snprintf(line, sizeof(line), "%d", libCount);
+  text("Photos on the frame", ROW_X, y, F_MD, C_MUTED, ML_DATUM); text(line, ROW_RIGHT, y, F_MDB, C_INK, MR_DATUM);
+  y += 40;
+  text("Memory card", ROW_X, y, F_MD, C_MUTED, ML_DATUM);
+  if (sdTotalMB > 0) {
+    snprintf(line, sizeof(line), "%.1f GB free of %.1f GB", (sdTotalMB - sdUsedMB) / 1024.0f, sdTotalMB / 1024.0f);
+    text(line, ROW_RIGHT, y, F_MDB, C_INK, MR_DATUM);
+    y += 24;
+    canvas.fillSmoothRoundRect(ROW_X, y, ROW_RIGHT - ROW_X, 10, 5, C_LINE);
+    const int used = (int)((uint64_t)(ROW_RIGHT - ROW_X) * sdUsedMB / sdTotalMB);
+    canvas.fillSmoothRoundRect(ROW_X, y, used < 10 ? 10 : used, 10, 5, C_FOREST);
+    y += 30;
+  } else {
+    text(sdReady ? "Checking" : "Not found", ROW_RIGHT, y, F_MDB, C_INK, MR_DATUM);
+    y += 40;
+  }
+  text("Wi-Fi address", ROW_X, y, F_MD, C_MUTED, ML_DATUM);
+  text(wifiState == WIFI_ST_CONNECTED ? ipText : "Not connected", ROW_RIGHT, y, F_MDB, C_INK, MR_DATUM);
+  y += 40;
+  text("Software", ROW_X, y, F_MD, C_MUTED, ML_DATUM);
+  snprintf(line, sizeof(line), "Version %s", FW_VERSION);
+  text(line, ROW_RIGHT, y, F_MDB, C_INK, MR_DATUM);
+  y += 40;
+  text("Free memory", ROW_X, y, F_MD, C_MUTED, ML_DATUM);
+  snprintf(line, sizeof(line), "%u KB  /  %u KB", (unsigned)(ESP.getFreeHeap() / 1024), (unsigned)(ESP.getFreePsram() / 1024));
+  text(line, ROW_RIGHT, y, F_MDB, C_INK, MR_DATUM);
+
+  pill(ROW_X, 330, 270, 52, "Re-read memory card", C_FOREST, C_CARD, F_SMB, ACT_RESCAN_SD, 0);
+  pill(ROW_X + 286, 330, 268, 52, "Screen colour test", C_LINE, C_INK, F_SMB, ACT_COLOR_TEST, 0);
+  pill(ROW_X, 400, 270, 52, "Restart the frame", C_LINE, C_INK, F_SMB, ACT_RESTART, 0);
+}
+
+static void drawSettingsScreen() {
+  hitCount = 0;
+  canvas.fillScreen(C_BG);
+  pageHeader("Settings", "<  Done");
+
+  static const char* const TABS[4] = { "Slideshow", "Display", "Wi-Fi", "About" };
+  canvas.fillRect(0, 71, 196, SCREEN_H - 71, C_GOLD_LT);
+  for (int i = 0; i < 4; ++i) {
+    const int y = 84 + i * 68;
+    if (settingsTab == i) {
+      canvas.fillSmoothRoundRect(10, y, 196, 58, 12, C_BG);
+      canvas.fillSmoothRoundRect(10, y + 10, 6, 38, 3, C_GOLD);
+    }
+    text(TABS[i], 34, y + 29, F_MDB, settingsTab == i ? C_FOREST : C_INK, ML_DATUM);
+    addHit(10, y, 186, 58, ACT_TAB, i, 12);
+  }
+
+  switch (settingsTab) {
+    case 0:
+      rowLabel(0, "Change photo every", nullptr);
+      rowStepper(0, S_INTERVAL, INTERVAL_LABELS[cfg[S_INTERVAL]]);
+      rowLabel(1, "Play order", nullptr);
+      rowSegments(1, S_ORDER, "Shuffle", "Oldest first", "Newest first");
+      rowLabel(2, "Change with a", nullptr);
+      rowSegments(2, S_TRANS, "Fade", "Slide", "Quick cut");
+      rowLabel(3, "Around photos", nullptr);
+      rowSegments(3, S_FIT, "Soft blur", "Black", "Fill screen");
+      rowLabel(4, "Pair up tall photos", "Two upright pictures side by side");
+      rowToggle(4, S_PAIRS);
+      rowLabel(5, "Show date and place", "When the photo has that information");
+      rowToggle(5, S_CAPTION);
+      break;
+    case 1: drawSettingsDisplayTab(); break;
+    case 2: drawSettingsWifiTab(); break;
+    default: drawSettingsAboutTab(); break;
+  }
+  drawToast();
+}
+
+// =====================================================================
+//  SCREEN: WI-FI NETWORK LIST
+// =====================================================================
+
+#define NETS_PER_PAGE 5
+
+static void drawWifiListScreen() {
+  hitCount = 0;
+  canvas.fillScreen(C_BG);
+  pageHeader("Choose your Wi-Fi", "<  Back");
+  pill(626, 12, 158, 44, "Look again", C_FOREST2, C_CARD, F_SMB, ACT_WIFI_RESCAN, 0);
+
+  if (netScanning) {
+    text("Looking for networks ...", SCREEN_W / 2, 220, F_LG, C_FOREST, MC_DATUM);
+    text("This takes a few seconds.", SCREEN_W / 2, 262, F_MD, C_MUTED, MC_DATUM);
+  } else if (netCount == 0) {
+    text("No networks found", SCREEN_W / 2, 200, F_LG, C_FOREST, MC_DATUM);
+    text("Move the frame closer to your router, then tap Look again.", SCREEN_W / 2, 242, F_MD, C_MUTED, MC_DATUM);
+  } else {
+    for (int i = 0; i < NETS_PER_PAGE; ++i) {
+      const int n = netPage * NETS_PER_PAGE + i;
+      if (n >= netCount) break;
+      const int y = 86 + i * 64;
+      canvas.fillSmoothRoundRect(24, y, 752, 56, 12, C_CARD);
+      signalBars(44, y + 16, nets[n].rssi, C_FOREST, C_LINE);
+      textFit(nets[n].ssid, 96, y + 28, 420, F_MDB, C_INK, ML_DATUM);
+      const bool current = wifiState == WIFI_ST_CONNECTED && strcmp(nets[n].ssid, wifiSsid) == 0;
+      text(current ? "Connected" : (nets[n].locked ? "Password needed" : "Open"), 730, y + 28, F_SM,
+           current ? C_FOREST : C_MUTED, MR_DATUM);
+      text(">", 752, y + 28, F_MDB, C_GOLD, MC_DATUM);
+      addHit(24, y, 752, 56, ACT_WIFI_PICK, n, 12);
+    }
+  }
+  const int pages = (netCount + NETS_PER_PAGE - 1) / NETS_PER_PAGE;
+  if (netPage > 0) pill(24, 416, 150, 50, "<  Earlier", C_FOREST, C_CARD, F_SMB, ACT_PAGE_PREV, 0);
+  if (netPage + 1 < pages) pill(626, 416, 150, 50, "More  >", C_FOREST, C_CARD, F_SMB, ACT_PAGE_NEXT, 0);
+  pill(270, 416, 260, 50, "My network is not listed", C_LINE, C_INK, F_SMB, ACT_WIFI_OTHER, 0);
+  drawToast();
+}
+
+// =====================================================================
+//  SCREEN: KEYBOARD
+// =====================================================================
+
+static void addKey(int x, int y, int w, int h, const char* label, int code) {
+  if (keyCount >= MAX_KEYS) return;
+  Key& k = keys[keyCount++];
+  k.x = (int16_t)x; k.y = (int16_t)y; k.w = (int16_t)w; k.h = (int16_t)h; k.code = (int16_t)code;
+  strlcpy(k.label, label, sizeof(k.label));
+}
+
+static void buildKeys() {
+  keyCount = 0;
+  const int pitch = 76, kw = 68, kh = 56, left = 24;
+  const int rowY[4] = { 150, 214, 278, 342 };
+  const char* rows[4];
+  if (kbLayer == 2) { rows[0] = "!@#$%^&*()"; rows[1] = "-_=+[]{}\\|"; rows[2] = ";:'\",.<>/?"; rows[3] = "`~"; }
+  else if (kbLayer == 1) { rows[0] = "1234567890"; rows[1] = "QWERTYUIOP"; rows[2] = "ASDFGHJKL"; rows[3] = "ZXCVBNM"; }
+  else { rows[0] = "1234567890"; rows[1] = "qwertyuiop"; rows[2] = "asdfghjkl"; rows[3] = "zxcvbnm"; }
+
+  for (int r = 0; r < 3; ++r) {
+    const int n = (int)strlen(rows[r]);
+    const int x0 = left + (10 - n) * pitch / 2;
+    for (int i = 0; i < n; ++i) {
+      const char label[2] = { rows[r][i], 0 };
+      addKey(x0 + i * pitch, rowY[r], kw, kh, label, rows[r][i]);
+    }
+  }
+  // fourth row: shift, letters, backspace
+  const int n = (int)strlen(rows[3]);
+  if (kbLayer != 2) addKey(left, rowY[3], 106, kh, kbLayer == 1 ? "SHIFT" : "Shift", KEY_SHIFT);
+  const int x0 = left + 114;
+  for (int i = 0; i < n; ++i) {
+    const char label[2] = { rows[3][i], 0 };
+    addKey(x0 + i * pitch, rowY[3], kw, kh, label, rows[3][i]);
+  }
+  addKey(SCREEN_W - 24 - 106, rowY[3], 106, kh, "Delete", KEY_BKSP);
+  // bottom row
+  addKey(left, 408, 130, 58, kbLayer == 2 ? "abc" : "#+=", KEY_SYM);
+  addKey(left + 138, 408, 422, 58, "space", KEY_SPACE);
+  addKey(left + 568, 408, 184, 58, kbTarget == KB_PASSWORD ? "Connect" : "Next", KEY_DONE);
+  // header keys
+  addKey(16, 12, 120, 44, "Cancel", KEY_CANCEL);
+  if (kbTarget == KB_PASSWORD) addKey(676, 84, 100, 50, kbShow ? "Hide" : "Show", KEY_EYE);
+}
+
+static void drawKey(int i, bool pressed) {
+  const Key& k = keys[i];
+  uint32_t fill = C_CARD, ink = C_INK;
+  const lgfx::IFont* font = F_MDB;
+  if (k.code == KEY_DONE) { fill = C_FOREST; ink = C_CARD; }
+  else if (k.code == KEY_CANCEL) { fill = C_FOREST2; ink = C_CARD; font = F_SMB; }
+  else if (k.code == KEY_BKSP) { fill = C_DANGER; ink = C_WHITE; font = F_SMB; }
+  else if (k.code == KEY_SHIFT) { fill = kbLayer == 1 ? C_GOLD : C_LINE; font = F_SMB; }
+  else if (k.code == KEY_SYM || k.code == KEY_EYE) { fill = C_LINE; font = F_SMB; }
+  else if (k.code == KEY_SPACE) { font = F_SM; ink = C_MUTED; }
+  if (pressed) { fill = C_GOLD; ink = C_INK; }
+  if (k.code != KEY_CANCEL) canvas.fillRoundRect(k.x, k.y + 2, k.w, k.h, 9, 0xC9C0A8u);   // key shadow
+  canvas.fillRoundRect(k.x, k.y, k.w, k.h, 9, fill);
+  text(k.label, k.x + k.w / 2, k.y + k.h / 2, font, ink, MC_DATUM);
+}
+
+static void drawKeyboardField() {
+  const int w = kbTarget == KB_PASSWORD ? 640 : 752;
+  canvas.fillRect(24, 82, 752, 56, C_BG);
+  canvas.fillRoundRect(24, 84, w, 50, 10, C_WHITE);
+  canvas.drawRoundRect(24, 84, w, 50, 10, C_GOLD);
+  char shown[72];
+  const size_t n = strlen(kbText);
+  if (kbTarget == KB_PASSWORD && !kbShow) { memset(shown, '*', n); shown[n] = 0; }
+  else strlcpy(shown, kbText, sizeof(shown));
+  // keep the end of long text visible
+  const char* p = shown;
+  while (*p && textWidth(p, F_MDB) > w - 44) ++p;
+  if (n == 0) {
+    text(kbTarget == KB_PASSWORD ? "Type the Wi-Fi password" : "Type the network name", 40, 109, F_MD, C_MUTED, ML_DATUM);
+  } else {
+    text(p, 40, 109, F_MDB, C_INK, ML_DATUM);
+    canvas.fillRect(42 + textWidth(p, F_MDB), 95, 2, 28, C_FOREST);     // cursor
+  }
+  if (kbTarget == KB_PASSWORD) {
+    for (int i = 0; i < keyCount; ++i) if (keys[i].code == KEY_EYE) drawKey(i, false);
+  }
+}
+
+static void drawKeyboardScreen() {
+  hitCount = 0;
+  buildKeys();
+  canvas.fillScreen(C_BG);
+  canvas.fillRect(0, 0, SCREEN_W, 68, C_FOREST);
+  canvas.fillRect(0, 68, SCREEN_W, 3, C_GOLD);
+  char title[80];
+  if (kbTarget == KB_PASSWORD) snprintf(title, sizeof(title), "Password for %s", pendingSsid);
+  else strlcpy(title, "Name of your Wi-Fi network", sizeof(title));
+  textFit(title, 156, 34, 620, F_LG, C_CARD, ML_DATUM);
+  for (int i = 0; i < keyCount; ++i) drawKey(i, false);
+  drawKeyboardField();
+}
+
+// =====================================================================
+//  SCREEN: COLOUR TEST
+// =====================================================================
+
+static void drawColorTestScreen() {
+  hitCount = 0;
+  canvas.fillScreen(C_WHITE);
+  canvas.fillRect(0, 0, SCREEN_W, 72, C_BLACK);
+  text("SCREEN COLOUR TEST", 24, 36, F_LG, C_WHITE, ML_DATUM);
+  static const char* const NAMES[6] = { "RED", "GREEN", "BLUE", "WHITE", "BLACK", "CREAM" };
+  static const uint32_t COLORS[6] = { 0xFF0000u, 0x00FF00u, 0x0000FFu, 0xFFFFFFu, 0x000000u, 0xF4EBD8u };
+  for (int i = 0; i < 6; ++i) {
+    const int x = 24 + (i % 3) * 254, y = 100 + (i / 3) * 160;
+    canvas.fillRect(x, y, 244, 132, COLORS[i]);
+    canvas.drawRect(x, y, 244, 132, C_BLACK);
+    text(NAMES[i], x + 122, y + 66, F_MDB, (i == 3 || i == 5 || i == 1) ? C_BLACK : C_WHITE, MC_DATUM);
+  }
+  text("Each block should match its name. Tap anywhere to go back.", 24, 448, F_MD, C_BLACK, ML_DATUM);
+}
+
+// =====================================================================
+//  REDRAW + TOAST + LOADER
+// =====================================================================
+
+static void redraw() {
+  if (sleeping) return;
+  if (screen == SCR_SLIDESHOW && !shownValid && greetingHeldUntil && (int32_t)(millis() - greetingHeldUntil) < 0) return;
+  switch (screen) {
+    case SCR_SLIDESHOW:  drawSlideshowScreen(); break;
+    case SCR_LIBRARY:    drawLibraryScreen(); break;
+    case SCR_PREVIEW:    drawPreviewScreen(); break;
+    case SCR_ADD:        drawAddScreen(); break;
+    case SCR_SETTINGS:   drawSettingsScreen(); break;
+    case SCR_WIFI_LIST:  drawWifiListScreen(); break;
+    case SCR_KEYBOARD:   drawKeyboardScreen(); break;
+    case SCR_COLOR_TEST: drawColorTestScreen(); break;
+  }
+  markAllDirty();
+  present();
+}
+
+static void showToast(const char* message) {
+  strlcpy(toastText, message, sizeof(toastText));
+  toastUntil = millis() + 3500;
+  if (!transActive) redraw();
+}
+
+static void loaderStart() { loaderActive = true; loaderSince = millis(); loaderLastFrame = 0; }
+
+static void loaderStop() { loaderActive = false; }
+
+// Animated hourglass, drawn over the middle of the current screen.
+static void drawLoaderFrame() {
+  const uint32_t now = millis();
+  const uint32_t elapsed = now - loaderSince;
+  if (elapsed < 250 || now - loaderLastFrame < 70 || sleeping) return;     // skip it for quick loads
+  loaderLastFrame = now;
+  const int cx = SCREEN_W / 2, cy = SCREEN_H / 2, top = cy - 84, bottom = cy + 84;
+
+  // Put back whatever is underneath, then draw this frame.
+  if (screen == SCR_SLIDESHOW && shownValid) {
+    memcpy(canvasPx + (size_t)top * SCREEN_W, slideCur + (size_t)top * SCREEN_W, (size_t)(bottom - top) * SCREEN_W * 2);
+  } else if (screen == SCR_PREVIEW) {
+    canvas.fillRect(cx - 90, top, 180, bottom - top, C_NIGHT);
+  } else {
+    return;
+  }
+  alphaRoundRect(cx - 74, cy - 74, 148, 148, 74, 165, C_BLACK);
+
+  const uint32_t phase = (elapsed - 250) % 2000u;
+  const float sand = phase < 200 ? 0.0f : (phase < 1400 ? (phase - 200) / 1200.0f : 1.0f);
+  const float angle = phase < 1600 ? 0.0f : ((phase - 1600) / 400.0f) * 3.14159265f;
+  const float c = cosf(angle), s = sinf(angle);
+  #define HG_X(px, py) (cx + (int)lroundf(c * (px) - s * (py)))
+  #define HG_Y(px, py) (cy + (int)lroundf(s * (px) + c * (py)))
+  const uint32_t frame = C_CARD, grain = 0xF8B13Bu;
+
+  // sand in the upper bulb (drains) and the lower bulb (piles up)
+  const float topLevel = -34.0f + 30.0f * sand;                   // surface y of the upper sand
+  if (sand < 0.98f) {
+    const float halfW = 20.0f * (-topLevel) / 38.0f;
+    canvas.fillTriangle(HG_X(-halfW, topLevel), HG_Y(-halfW, topLevel), HG_X(halfW, topLevel), HG_Y(halfW, topLevel),
+                        HG_X(0, -3), HG_Y(0, -3), grain);
+  }
+  if (sand > 0.02f) {
+    const float pile = 30.0f * sand;
+    canvas.fillTriangle(HG_X(-20, 37), HG_Y(-20, 37), HG_X(20, 37), HG_Y(20, 37), HG_X(0, 37 - pile), HG_Y(0, 37 - pile), grain);
+  }
+  if (sand > 0.0f && sand < 1.0f) canvas.drawWideLine(HG_X(0, -2), HG_Y(0, -2), HG_X(0, 36), HG_Y(0, 36), 1.2f, grain);
+
+  // glass and caps
+  canvas.drawWideLine(HG_X(-22, -40), HG_Y(-22, -40), HG_X(-3, 0), HG_Y(-3, 0), 1.6f, frame);
+  canvas.drawWideLine(HG_X(22, -40), HG_Y(22, -40), HG_X(3, 0), HG_Y(3, 0), 1.6f, frame);
+  canvas.drawWideLine(HG_X(-3, 0), HG_Y(-3, 0), HG_X(-22, 40), HG_Y(-22, 40), 1.6f, frame);
+  canvas.drawWideLine(HG_X(3, 0), HG_Y(3, 0), HG_X(22, 40), HG_Y(22, 40), 1.6f, frame);
+  canvas.drawWideLine(HG_X(-27, -44), HG_Y(-27, -44), HG_X(27, -44), HG_Y(27, -44), 3.5f, frame);
+  canvas.drawWideLine(HG_X(-27, 44), HG_Y(-27, 44), HG_X(27, 44), HG_Y(27, 44), 3.5f, frame);
+  #undef HG_X
+  #undef HG_Y
+
+  markDirty(top, bottom);
+  present();
+}
+
+// =====================================================================
+//  SLIDESHOW ENGINE
+// =====================================================================
+
+static int preloadBad = -1;                    // slide whose background decode failed
+
+static uint32_t postSlideJob(int idx) {
+  Job* j = &jobScratch;
+  j->type = JOB_SLIDE;
+  j->dst = slideNext;
+  j->fit = cfg[S_FIT];
+  j->p[0] = *photoAt(slides[idx].a);
+  j->n = 1;
+  if (slides[idx].b >= 0) { j->p[1] = *photoAt(slides[idx].b); j->n = 2; }
+  return postJob(j);
+}
+
+// Forget any photo work that was queued for the slideshow.
+static void dropSlideJobs() {
+  wantSlide = -1; preloadSlide = -1; nextReady = -1; preloadBad = -1;
+  loaderStop();
+}
+
+static void finishTransition() {
+  transActive = false;
+  uint16_t* t = slideCur; slideCur = slideNext; slideNext = t;
+  curSlide = transTo;
+  shownA = *photoAt(slides[curSlide].a);
+  shownPair = slides[curSlide].b >= 0;
+  if (shownPair) shownB = *photoAt(slides[curSlide].b);
+  shownValid = true;
+  shownPos = curSlide + 1;
+  nextReady = -1;
+  needFreshSlide = false;
+  slideShownAt = millis();
+
+  // End of a shuffled lap: deal a fresh order for the next one.
+  if (cfg[S_ORDER] == ORDER_SHUFFLE && slideCount > 2 && curSlide == slideCount - 1) {
+    buildOrder();
+    const int shown = findPhotoByName(shownA.name);
+    if (photoOrder[0] == shown) { photoOrder[0] = photoOrder[libCount - 1]; photoOrder[libCount - 1] = (int16_t)shown; }
+    buildSlides();
+    curSlide = -1;
+    preloadBad = -1;
+  }
+  if (screen == SCR_SLIDESHOW) redraw();
+}
+
+static void startTransition(int idx, int dir) {
+  transTo = idx;
+  transDir = (int8_t)dir;
+  uint8_t kind = cfg[S_TRANS];
+  if (!shownValid || screen != SCR_SLIDESHOW || overlayVisible || sleeping || dir == 0) kind = TRANS_NONE;
+  if (kind == TRANS_NONE) { finishTransition(); return; }
+  transKind = kind;
+  transActive = true;
+  transStart = millis();
+}
+
+// Rows [y0, y1) of the picture part-way (p = 0..256) between the current and
+// the next slide. "forPanel" writes framebuffer byte order, otherwise canvas order.
+static void transitionRows(int y0, int y1, int p, uint16_t* out, bool forPanel) {
+  if (transKind == TRANS_FADE) {
+    const uint32_t a = (uint32_t)p >> 3;                      // 0..32
+    for (int y = y0; y < y1; ++y) {
+      const uint16_t* A = slideCur + (size_t)y * SCREEN_W;
+      const uint16_t* B = slideNext + (size_t)y * SCREEN_W;
+      uint16_t* o = out + (size_t)y * SCREEN_W;
+      for (int x = 0; x < SCREEN_W; ++x) {
+        const uint32_t ea = spread565(__builtin_bswap16(A[x]));
+        const uint32_t eb = spread565(__builtin_bswap16(B[x]));
+        const uint32_t m = ((ea * (32 - a) + eb * a) >> 5) & 0x07E0F81Fu;
+        const uint16_t v = (uint16_t)(m | (m >> 16));
+        o[x] = forPanel ? v : __builtin_bswap16(v);
+      }
+    }
+    return;
+  }
+  // Slide: the new photo pushes the old one off the screen.
+  int off = (p * SCREEN_W / 256) & ~1;                        // even, keeps 32-bit alignment
+  if (off > SCREEN_W) off = SCREEN_W;
+  for (int y = y0; y < y1; ++y) {
+    const uint16_t* A = slideCur + (size_t)y * SCREEN_W;
+    const uint16_t* B = slideNext + (size_t)y * SCREEN_W;
+    uint16_t* o = out + (size_t)y * SCREEN_W;
+    const uint16_t* first; const uint16_t* second; int firstLen;
+    if (transDir >= 0) { first = A + off; firstLen = SCREEN_W - off; second = B; }
+    else               { first = B + (SCREEN_W - off); firstLen = off; second = A; }
+    if (forPanel) {
+      swapCopy(o, first, firstLen);
+      swapCopy(o + firstLen, second, SCREEN_W - firstLen);
+    } else {
+      memcpy(o, first, (size_t)firstLen * 2);
+      memcpy(o + firstLen, second, (size_t)(SCREEN_W - firstLen) * 2);
+    }
+  }
+}
+
+static void renderTransitionFrame() {
+  const uint32_t elapsed = millis() - transStart;
+  if (elapsed >= TRANSITION_MS) { finishTransition(); return; }
+  const float t = (float)elapsed / (float)TRANSITION_MS;
+  const int p = (int)(t * t * (3.0f - 2.0f * t) * 256.0f);    // ease in and out
+
+  uint16_t* back = (uint16_t*)fb[fbBack];
+  char clock[16];
+  const bool keepClock = cfg[S_CLOCK] && clockText(clock, sizeof(clock));
+  const int split = keepClock ? SCREEN_H - 84 : SCREEN_H;
+  transitionRows(0, split, p, back, true);
+  if (keepClock) {
+    // The strip with the clock goes through the canvas so the clock stays put.
+    transitionRows(split, SCREEN_H, p, canvasPx, false);
+    scrim(SCREEN_H - 84, SCREEN_H, 0, 170);
+    text(clock, SCREEN_W - 22, SCREEN_H - 30, F_LG, C_WHITE, MR_DATUM);
+    swapCopy(back + (size_t)split * SCREEN_W, canvasPx + (size_t)split * SCREEN_W, (size_t)(SCREEN_H - split) * SCREEN_W);
+  }
+  // Neither framebuffer matches the canvas now.
+  staleTop[0] = staleTop[1] = 0;
+  staleBot[0] = staleBot[1] = SCREEN_H;
+  flipBuffers();
+}
+
+// Show slide idx (dir: +1 forwards, -1 backwards, 0 no animation).
+static void goToSlide(int idx, int dir, bool byUser) {
+  if (slideCount == 0 || idx < 0 || idx >= slideCount) return;
+  loaderStop();
+  if (nextReady == idx) { startTransition(idx, dir); return; }
+  wantSlide = idx; wantDir = (int8_t)dir; wantUser = byUser;
+  nextReady = -1;
+  if (preloadSlide == idx) wantJob = preloadJob;              // already being decoded
+  else wantJob = postSlideJob(idx);
+  preloadSlide = -1;
+  if (byUser) loaderStart();
+}
+
+static void advanceSlide(int dir, bool byUser) {
+  if (transActive) finishTransition();
+  if (slideCount == 0) return;
+  if (slideCount == 1 && shownValid) return;
+  goToSlide(dir < 0 ? prevSlideIndex() : nextSlideIndex(), dir, byUser);
+}
+
+static void slideshowTick() {
+  if (screen != SCR_SLIDESHOW || sleeping) return;
+  if (transActive) { renderTransitionFrame(); return; }
+  if (slideCount == 0) return;
+
+  if (wantSlide >= 0) {
+    if (jobFinished(wantJob)) {
+      const int idx = wantSlide;
+      wantSlide = -1;
+      loaderStop();
+      if (jobDoneOk) {
+        wantFailures = 0;
+        nextReady = idx;
+        startTransition(idx, wantDir);
+      } else if (++wantFailures < slideCount && wantFailures < 25) {
+        // Unreadable file: quietly move on to the one after it.
+        const int step = wantDir < 0 ? -1 : 1;
+        goToSlide((idx + step + slideCount) % slideCount, wantDir, wantUser);
+      } else {
+        wantFailures = 0;
+        slideShownAt = millis();
+        showToast("Some photos could not be opened");
+      }
+    } else if (loaderActive) {
+      drawLoaderFrame();
+    }
+    return;
+  }
+
+  if (preloadSlide >= 0 && jobFinished(preloadJob)) {
+    if (jobDoneOk) nextReady = preloadSlide; else preloadBad = preloadSlide;
+    preloadSlide = -1;
+  }
+
+  if (!shownValid || needFreshSlide) {
+    needFreshSlide = false;
+    goToSlide(curSlide >= 0 ? curSlide : 0, 0, false);
+    return;
+  }
+
+  const uint32_t now = millis();
+  const uint32_t interval = (uint32_t)INTERVALS[cfg[S_INTERVAL]] * 1000UL;
+  if (!slideshowPaused && !overlayVisible && slideCount > 1 && now - slideShownAt >= interval) {
+    goToSlide(nextSlideIndex(), 1, false);
+    return;
+  }
+
+  // Decode the next slide ahead of time so the change is instant.
+  if (slideCount > 1 && preloadSlide < 0 && now - slideShownAt > 300) {
+    const int next = nextSlideIndex();
+    if (nextReady != next && preloadBad != next) {
+      preloadSlide = next;
+      preloadJob = postSlideJob(next);
+    }
+  }
+}
+
+static void enterSlideshow() {
+  screen = SCR_SLIDESHOW;
+  overlayVisible = false;
+  confirmOpen = false;
+  dropSlideJobs();
+  slideShownAt = millis();
+  redraw();
+}
+
+// =====================================================================
+//  LIBRARY + PREVIEW LOGIC
+// =====================================================================
+
+static void openGalleryPage(int page, bool keepShown) {
+  galleryPage = clampi(page, 0, galleryPages() - 1);
+  if (!keepShown) galleryMaskShown = 0;
+  dropSlideJobs();
+  Job* j = &jobScratch;
+  j->type = JOB_THUMBS;
+  j->n = 0;
+  for (int i = 0; i < THUMBS_PER_PAGE; ++i) {
+    const int photo = galleryPage * THUMBS_PER_PAGE + i;
+    if (photo >= libCount) break;
+    j->p[j->n++] = *photoAt(libView[photo]);
+  }
+  if (j->n > 0) galleryJob = postJob(j);
+}
+
+static void openPreview(int viewIndex) {
+  if (viewIndex < 0 || viewIndex >= libCount) return;
+  previewPhoto = viewIndex;
+  previewReady = false; previewFailed = false; confirmOpen = false;
+  screen = SCR_PREVIEW;
+  dropSlideJobs();
+  Job* j = &jobScratch;
+  j->type = JOB_SLIDE;
+  j->n = 1;
+  j->p[0] = *photoAt(libView[viewIndex]);
+  j->fit = FIT_BLUR;
+  j->dst = slideNext;
+  previewJob = postJob(j);
+  loaderStart();
+  redraw();
+}
+
+static void libraryTick() {
+  if (sleeping) return;
+  if (screen == SCR_LIBRARY) {
+    const uint32_t fresh = thumbReadyMask & ~galleryMaskShown;
+    if (fresh) {
+      galleryMaskShown |= fresh;
+      for (int i = 0; i < THUMBS_PER_PAGE; ++i) {
+        if (!(fresh & (0x101u << i))) continue;
+        drawThumbCell(i);
+        int x, y; thumbCellRect(i, &x, &y);
+        markDirty(y - 6, y + THUMB_H + 8);
+      }
+      present();
+    }
+  } else if (screen == SCR_PREVIEW && !previewReady && !previewFailed) {
+    if (jobFinished(previewJob)) {
+      loaderStop();
+      previewReady = jobDoneOk;
+      previewFailed = !jobDoneOk;
+      redraw();
+    } else if (loaderActive && !confirmOpen) {
+      drawLoaderFrame();
+    }
+  }
+}
+
+static bool deletePhoto(int photo) {
+  if (photo < 0 || photo >= libCount) return false;
+  char path[NAME_LEN + 24];
+  photoPath(photoAt(photo)->name, path, sizeof(path));
+  const bool removed = SD.remove(path);
+  Serial.printf("%s %s\n", removed ? "Deleted" : "Could not delete", path);
+  thumbPath(photoAt(photo)->name, path, sizeof(path));
+  SD.remove(path);
+  if (!removed) return false;
+
+  xSemaphoreTake(libMutex, portMAX_DELAY);
+  PhotoInfo* t = libTable[libActive];
+  memmove(&t[photo], &t[photo + 1], (size_t)(libCount - 1 - photo) * sizeof(PhotoInfo));
+  --libCount;
+  libRefCount = libCount;
+  xSemaphoreGive(libMutex);
+
+  dropSlideJobs();
+  rebuildShow();
+  requestScan();                                 // also refreshes the saved index
+  return true;
+}
+
+// The background scan finished: switch to the new table.
+static void adoptLibrary() {
+  if (!libPendingReady) return;
+  if (transActive) finishTransition();
+  if (xSemaphoreTake(libMutex, 0) != pdTRUE) return;          // website is reading; try again next loop
+
+  char previewName[NAME_LEN] = "";
+  if (screen == SCR_PREVIEW && previewPhoto >= 0 && previewPhoto < libCount) {
+    strlcpy(previewName, photoAt(libView[previewPhoto])->name, NAME_LEN);
+  }
+  char newName[NAME_LEN];
+  strlcpy(newName, libPendingNewName, NAME_LEN);
+  const int added = libPendingAdded;
+  const bool hadNone = libCount == 0;
+  libActive ^= 1;
+  libCount = libPendingCount;
+  libRefCount = libCount;
+  libPendingReady = false;
+  xSemaphoreGive(libMutex);
+
+  const bool wasWaiting = wantSlide >= 0;
+  dropSlideJobs();
+  rebuildShow();
+  if (wasWaiting && shownValid && screen == SCR_SLIDESHOW) goToSlide(nextSlideIndex(), 1, false);
+  if (screen == SCR_SLIDESHOW) slideShownAt = millis();
+
+  if (screen == SCR_PREVIEW) {
+    int found = -1;
+    for (int i = 0; i < libCount; ++i) if (strcmp(photoAt(libView[i])->name, previewName) == 0) { found = i; break; }
+    if (found >= 0) previewPhoto = found;
+    else { screen = SCR_LIBRARY; confirmOpen = false; }
+  }
+  if (screen == SCR_LIBRARY) openGalleryPage(galleryPage, false);
+
+  if (added > 0) {
+    char msg[48];
+    snprintf(msg, sizeof(msg), added == 1 ? "%d new photo added" : "%d new photos added", added);
+    strlcpy(toastText, msg, sizeof(toastText));
+    toastUntil = millis() + 4000;
+    if (screen == SCR_SLIDESHOW && !hadNone) {
+      const int p = findPhotoByName(newName);
+      const int s = p >= 0 ? findSlideWithPhoto(p) : -1;
+      if (s >= 0) { needFreshSlide = false; goToSlide(s, 1, false); }
+    }
+  }
+  redraw();
+}
+
+// =====================================================================
+//  WI-FI
+// =====================================================================
+
+static void startWebsite();
+
+static void redrawIfShowingWifi() {
+  if (transActive || screen == SCR_KEYBOARD) return;
+  if (screen == SCR_SETTINGS || screen == SCR_ADD || screen == SCR_WIFI_LIST ||
+      (screen == SCR_SLIDESHOW && (!shownValid || toastText[0]))) redraw();
+}
+
+static void wifiConnect(bool announce) {
+  wifiAnnounce = announce;
+  ipText[0] = 0;
+  if (!wifiSsid[0]) { wifiState = WIFI_ST_OFF; return; }
+  WiFi.setHostname(FRAME_HOSTNAME);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.disconnect(false, false);
+  WiFi.begin(wifiSsid, wifiPass);                // DHCP; never blocks the screen
+  wifiState = WIFI_ST_CONNECTING;
+  wifiSince = millis();
+  Serial.printf("Wi-Fi: joining \"%s\"\n", wifiSsid);
+}
+
+static void saveWifi() {
+  prefs.putString("wifi_ssid", wifiSsid);
+  prefs.putString("wifi_pass", wifiPass);
+}
+
+static void onWifiUp() {
+  wifiState = WIFI_ST_CONNECTED;
+  strlcpy(ipText, WiFi.localIP().toString().c_str(), sizeof(ipText));
+  Serial.printf("Wi-Fi connected: http://%s  (signal %d dBm)\n", ipText, (int)WiFi.RSSI());
+  if (!webStarted) startWebsite();
+  configTzTime(TIMEZONES[cfg[S_TZ]].posix, "pool.ntp.org", "time.nist.gov");
+  if (wifiAnnounce) {
+    wifiAnnounce = false;
+    strlcpy(toastText, "Wi-Fi connected", sizeof(toastText));
+    toastUntil = millis() + 3500;
+  }
+  redrawIfShowingWifi();
+}
+
+static void startNetScan() {
+  netCount = 0; netPage = 0;
+  if (wifiState != WIFI_ST_CONNECTED) WiFi.disconnect(false, false);   // a scan cannot run while joining
+  WiFi.mode(WIFI_STA);
+  WiFi.scanDelete();
+  WiFi.scanNetworks(true);                       // asynchronous
+  netScanning = true;
+}
+
+static void collectNetworks(int found) {
+  netCount = 0;
+  for (int i = 0; i < found; ++i) {
+    String ssid = WiFi.SSID(i);
+    if (ssid.length() == 0 || ssid.length() > 32) continue;
+    const int rssi = WiFi.RSSI(i);
+    const bool locked = WiFi.encryptionType(i) != WIFI_AUTH_OPEN;
+    int at = -1;
+    for (int k = 0; k < netCount; ++k) if (strcmp(nets[k].ssid, ssid.c_str()) == 0) { at = k; break; }
+    if (at >= 0) { if (rssi > nets[at].rssi) nets[at].rssi = (int8_t)rssi; continue; }
+    if (netCount >= MAX_NETS) continue;
+    strlcpy(nets[netCount].ssid, ssid.c_str(), sizeof(nets[netCount].ssid));
+    nets[netCount].rssi = (int8_t)clampi(rssi, -127, 0);
+    nets[netCount].locked = locked;
+    ++netCount;
+  }
+  // strongest first
+  for (int i = 1; i < netCount; ++i) {
+    WifiNet key = nets[i];
+    int j = i - 1;
+    while (j >= 0 && nets[j].rssi < key.rssi) { nets[j + 1] = nets[j]; --j; }
+    nets[j + 1] = key;
+  }
+}
+
+static void wifiTick() {
+  const uint32_t now = millis();
+  const bool up = WiFi.status() == WL_CONNECTED;
+
+  if (netScanning) {
+    const int found = WiFi.scanComplete();
+    if (found >= 0 || found == -2) {
+      netScanning = false;
+      collectNetworks(found > 0 ? found : 0);
+      WiFi.scanDelete();
+      if (!up && wifiSsid[0]) { WiFi.begin(wifiSsid, wifiPass); wifiState = WIFI_ST_CONNECTING; wifiSince = now; }
+      if (screen == SCR_WIFI_LIST) redraw();
+    }
+  }
+
+  switch (wifiState) {
+    case WIFI_ST_CONNECTING:
+      if (up) onWifiUp();
+      else if (!netScanning && now - wifiSince > 20000) {
+        wifiState = WIFI_ST_FAILED;
+        wifiLastRetry = now;
+        Serial.println("Wi-Fi: could not join; will keep trying.");
+        if (wifiAnnounce) {
+          wifiAnnounce = false;
+          strlcpy(toastText, "Could not join that Wi-Fi", sizeof(toastText));
+          toastUntil = now + 4000;
+        }
+        redrawIfShowingWifi();
+      }
+      break;
+    case WIFI_ST_CONNECTED:
+      if (!up) { wifiState = WIFI_ST_CONNECTING; wifiSince = now; ipText[0] = 0; redrawIfShowingWifi(); }
+      break;
+    case WIFI_ST_FAILED:
+      if (up) onWifiUp();
+      else if (!netScanning && screen != SCR_WIFI_LIST && screen != SCR_KEYBOARD && now - wifiLastRetry > 30000) {
+        wifiLastRetry = now;
+        WiFi.disconnect(false, false);
+        WiFi.begin(wifiSsid, wifiPass);
+      }
+      break;
+    default: break;
+  }
+}
+
+// =====================================================================
+//  SETTINGS CHANGES
+// =====================================================================
+
+static void setSetting(int id, int value, bool save) {
+  if (id < 0 || id >= S_COUNT) return;
+  value = clampi(value, SETTINGS[id].lo, SETTINGS[id].hi);
+  if (cfg[id] == value) { if (save) prefs.putUChar(SETTINGS[id].key, (uint8_t)value); return; }
+  cfg[id] = (uint8_t)value;
+  if (save) prefs.putUChar(SETTINGS[id].key, (uint8_t)value);
+  switch (id) {
+    case S_BRIGHT: applyBacklight(); break;
+    case S_ORDER:
+    case S_PAIRS:
+      if (transActive) finishTransition();
+      dropSlideJobs();
+      rebuildShow();
+      break;
+    case S_FIT:
+      if (transActive) finishTransition();
+      dropSlideJobs();
+      if (shownValid) needFreshSlide = true;      // draw the current photo again the new way
+      break;
+    case S_TZ: applyTimeZone(); lastClockMinute = -1; break;
+    case S_INTERVAL: slideShownAt = millis(); break;
+    default: break;
+  }
+}
+
+// =====================================================================
+//  KEYBOARD LOGIC
+// =====================================================================
+
+static void openKeyboard(KbTarget target, const char* initial, Screen returnTo) {
+  kbTarget = target;
+  strlcpy(kbText, initial, sizeof(kbText));
+  kbLayer = 0;
+  kbShow = true;
+  kbReturn = returnTo;
+  pressKey = -1;
+  screen = SCR_KEYBOARD;
+  redraw();
+}
+
+static int keyAt(int x, int y) {
+  for (int i = 0; i < keyCount; ++i) {
+    const Key& k = keys[i];
+    if (x >= k.x - 4 && x < k.x + k.w + 4 && y >= k.y - 4 && y < k.y + k.h + 4) return i;
+  }
+  return -1;
+}
+
+static void keyboardCommit() {
+  if (kbTarget == KB_SSID) {
+    if (!kbText[0]) return;
+    strlcpy(pendingSsid, kbText, sizeof(pendingSsid));
+    openKeyboard(KB_PASSWORD, "", kbReturn);
+    return;
+  }
+  strlcpy(wifiSsid, pendingSsid, sizeof(wifiSsid));
+  strlcpy(wifiPass, kbText, sizeof(wifiPass));
+  saveWifi();
+  wifiConnect(true);
+  screen = SCR_SETTINGS;
+  settingsTab = 2;
+  redraw();
+}
+
+static void keyAction(int index) {
+  const Key k = keys[index];
+  const size_t len = strlen(kbText);
+  const size_t maxLen = kbTarget == KB_SSID ? 32 : 63;
+  bool layoutChanged = false;
+  switch (k.code) {
+    case KEY_SHIFT:  kbLayer = kbLayer == 1 ? 0 : 1; layoutChanged = true; break;
+    case KEY_SYM:    kbLayer = kbLayer == 2 ? 0 : 2; layoutChanged = true; break;
+    case KEY_EYE:    kbShow = !kbShow; layoutChanged = true; break;
+    case KEY_BKSP:   if (len) kbText[len - 1] = 0; break;
+    case KEY_SPACE:  if (len < maxLen) { kbText[len] = ' '; kbText[len + 1] = 0; } break;
+    case KEY_CANCEL: screen = kbReturn; redraw(); return;
+    case KEY_DONE:   keyboardCommit(); return;
+    default:
+      if (len < maxLen) { kbText[len] = (char)k.code; kbText[len + 1] = 0; }
+      if (kbLayer == 1) { kbLayer = 0; layoutChanged = true; }      // shift applies to one letter
+      break;
+  }
+  if (layoutChanged) { redraw(); return; }
+  drawKey(index, false);
+  drawKeyboardField();
+  markDirty(80, 140);
+  markDirty(k.y, k.y + k.h + 3);
+  present();
+}
+
+// =====================================================================
+//  TOUCH ACTIONS
+// =====================================================================
+
+static void sliderTo(int x) {
+  const int v = 10 + (clampi(x, SLIDER_X, SLIDER_X + SLIDER_W) - SLIDER_X) * 245 / SLIDER_W;
+  if (v == cfg[S_BRIGHT]) return;
+  setSetting(S_BRIGHT, v, false);                 // saved when the finger lifts
+  redraw();
+}
+
+static void goBack() {
+  switch (screen) {
+    case SCR_LIBRARY:    enterSlideshow(); return;
+    case SCR_PREVIEW:    screen = SCR_LIBRARY; confirmOpen = false; loaderStop();
+                         openGalleryPage(previewPhoto / THUMBS_PER_PAGE, previewPhoto / THUMBS_PER_PAGE == galleryPage); break;
+    case SCR_ADD:        if (addReturn == SCR_SLIDESHOW) { enterSlideshow(); return; }
+                         screen = addReturn;
+                         if (screen == SCR_LIBRARY) openGalleryPage(galleryPage, true);
+                         break;
+    case SCR_SETTINGS:   enterSlideshow(); return;
+    case SCR_WIFI_LIST:  screen = SCR_SETTINGS; settingsTab = 2; break;
+    case SCR_COLOR_TEST: screen = SCR_SETTINGS; break;
+    default: break;
+  }
+  redraw();
+}
+
+static void performAction(uint8_t act, int arg) {
+  switch (act) {
+    case ACT_PREV: overlayUntil = millis() + OVERLAY_MS; advanceSlide(-1, true); break;
+    case ACT_NEXT: overlayUntil = millis() + OVERLAY_MS; advanceSlide(1, true); break;
+    case ACT_PLAY:
+      slideshowPaused = !slideshowPaused;
+      slideShownAt = millis();
+      overlayUntil = millis() + OVERLAY_MS;
+      break;
+    case ACT_OPEN_LIBRARY:
+      if (transActive) finishTransition();
+      overlayVisible = false;
+      screen = SCR_LIBRARY;
+      openGalleryPage(galleryPage, false);
+      break;
+    case ACT_OPEN_SETTINGS:
+      if (transActive) finishTransition();
+      overlayVisible = false; dropSlideJobs();
+      screen = SCR_SETTINGS;
+      break;
+    case ACT_OPEN_ADD:
+      if (transActive) finishTransition();
+      overlayVisible = false; dropSlideJobs();
+      addReturn = (screen == SCR_ADD) ? SCR_SLIDESHOW : screen;
+      screen = SCR_ADD;
+      break;
+    case ACT_BACK: goBack(); return;
+    case ACT_THUMB: openPreview(galleryPage * THUMBS_PER_PAGE + arg); return;
+    case ACT_PAGE_PREV:
+    case ACT_PAGE_NEXT: {
+      const int d = act == ACT_PAGE_NEXT ? 1 : -1;
+      if (screen == SCR_LIBRARY) openGalleryPage(galleryPage + d, false);
+      else if (screen == SCR_WIFI_LIST) netPage = clampi(netPage + d, 0, (netCount - 1) / NETS_PER_PAGE);
+      break;
+    }
+    case ACT_DELETE: confirmOpen = true; break;
+    case ACT_CONFIRM_NO: confirmOpen = false; break;
+    case ACT_CONFIRM_YES: {
+      confirmOpen = false;
+      loaderStop();
+      const int page = previewPhoto / THUMBS_PER_PAGE;
+      const bool ok = previewPhoto >= 0 && previewPhoto < libCount && deletePhoto(libView[previewPhoto]);
+      screen = SCR_LIBRARY;
+      openGalleryPage(page, false);
+      showToast(ok ? "Photo deleted" : "That photo could not be deleted");
+      return;
+    }
+    case ACT_SHOW_IN_SHOW: {
+      if (previewPhoto < 0 || previewPhoto >= libCount) break;
+      const int s = findSlideWithPhoto(libView[previewPhoto]);
+      enterSlideshow();
+      if (s >= 0) { needFreshSlide = false; goToSlide(s, 0, true); }
+      return;
+    }
+    case ACT_TAB: settingsTab = (uint8_t)arg; break;
+    case ACT_SEG: setSetting(arg / 8, arg % 8, true); break;
+    case ACT_STEP: {
+      const int id = arg / 2, d = (arg & 1) ? 1 : -1;
+      int v = cfg[id] + d;
+      if (id == S_NFROM || id == S_NTO) v = (v + 24) % 24;       // hours wrap around
+      setSetting(id, v, true);
+      break;
+    }
+    case ACT_TOGGLE: setSetting(arg, cfg[arg] ? 0 : 1, true); break;
+    case ACT_WIFI_OPEN: screen = SCR_WIFI_LIST; startNetScan(); break;
+    case ACT_WIFI_RESCAN: startNetScan(); break;
+    case ACT_WIFI_PICK:
+      if (arg < 0 || arg >= netCount) break;
+      strlcpy(pendingSsid, nets[arg].ssid, sizeof(pendingSsid));
+      if (nets[arg].locked) {
+        openKeyboard(KB_PASSWORD, strcmp(pendingSsid, wifiSsid) == 0 ? wifiPass : "", SCR_WIFI_LIST);
+        return;
+      }
+      strlcpy(wifiSsid, pendingSsid, sizeof(wifiSsid));
+      wifiPass[0] = 0;
+      saveWifi();
+      wifiConnect(true);
+      screen = SCR_SETTINGS; settingsTab = 2;
+      break;
+    case ACT_WIFI_OTHER: openKeyboard(KB_SSID, "", SCR_WIFI_LIST); return;
+    case ACT_WIFI_FORGET:
+      wifiSsid[0] = 0; wifiPass[0] = 0;
+      saveWifi();
+      WiFi.disconnect(false, true);
+      wifiState = WIFI_ST_OFF; ipText[0] = 0;
+      break;
+    case ACT_COLOR_TEST: screen = SCR_COLOR_TEST; break;
+    case ACT_RESCAN_SD: requestScan(); showToast("Checking the memory card"); return;
+    case ACT_RESTART:
+      canvas.fillScreen(C_FOREST);
+      text("Restarting ...", SCREEN_W / 2, SCREEN_H / 2, F_LG, C_CARD, MC_DATUM);
+      markAllDirty(); present();
+      delay(400);
+      ESP.restart();
+      return;
+    default: break;
+  }
+  if (!transActive) redraw();
+}
+
+static int hitAt(int x, int y) {
+  const int slop = 12;
+  for (int pass = 0; pass < 2; ++pass) {                       // exact match first, then nearby
+    const int s = pass == 0 ? 0 : slop;
+    for (int i = hitCount - 1; i >= 0; --i) {
+      const Hit& h = hits[i];
+      if (x >= h.x - s && x < h.x + h.w + s && y >= h.y - s && y < h.y + h.h + s) return i;
+    }
+  }
+  return -1;
+}
+
+static void wakeScreen() {
+  sleeping = false;
+  wakeUntil = millis() + 120000;
+  applyBacklight();
+  slideShownAt = millis();
+  redraw();
+}
+
+static bool swallowTouch = false;               // ignore the touch that woke the screen
+
+static void onTouchDown(int x, int y) {
+  lastTouchAt = millis();
+  wakeUntil = lastTouchAt + 120000;
+  pressHit = -1; pressKey = -1; pressCancelled = false;
+  if (sleeping) { swallowTouch = true; wakeScreen(); return; }
+  if (overlayVisible) overlayUntil = lastTouchAt + OVERLAY_MS;
+
+  if (screen == SCR_KEYBOARD) {
+    pressKey = keyAt(x, y);
+    if (pressKey >= 0) {
+      drawKey(pressKey, true);
+      markDirty(keys[pressKey].y, keys[pressKey].y + keys[pressKey].h + 3);
+      present();
+    }
+    return;
+  }
+  if (transActive) return;
+  pressHit = hitAt(x, y);
+  if (pressHit < 0) return;
+  const Hit& h = hits[pressHit];
+  if (h.act == ACT_SLIDER) { sliderTo(x); return; }
+  alphaRoundRect(h.x, h.y, h.w, h.h, h.radius, 70, C_BLACK);  // instant "pressed" look
+  markDirty(h.y, h.y + h.h);
+  present();
+}
+
+static void onTouchMove(int x, int y) {
+  if (swallowTouch) return;
+  if (screen == SCR_KEYBOARD) {
+    if (pressKey >= 0 && keyAt(x, y) != pressKey) {
+      drawKey(pressKey, false);
+      markDirty(keys[pressKey].y, keys[pressKey].y + keys[pressKey].h + 3);
+      present();
+      pressKey = -1;
+    }
+    return;
+  }
+  if (pressHit >= 0 && pressHit < hitCount && hits[pressHit].act == ACT_SLIDER && !pressCancelled) { sliderTo(x); return; }
+  if (pressHit >= 0 && !pressCancelled && (abs(x - downX) > 28 || abs(y - downY) > 28)) {
+    pressCancelled = true;                                      // finger slid away: not a tap
+    if (!transActive) redraw();
+  }
+}
+
+static void onSwipe(int dir) {                    // +1 = towards the next item
+  switch (screen) {
+    case SCR_SLIDESHOW: if (shownValid) advanceSlide(dir, true); break;
+    case SCR_LIBRARY: {
+      const int page = clampi(galleryPage + dir, 0, galleryPages() - 1);
+      if (page != galleryPage) { openGalleryPage(page, false); redraw(); }
+      break;
+    }
+    case SCR_PREVIEW:
+      if (!confirmOpen && previewPhoto + dir >= 0 && previewPhoto + dir < libCount) openPreview(previewPhoto + dir);
+      break;
+    default: break;
+  }
+}
+
+static void onTapNothing() {
+  switch (screen) {
+    case SCR_SLIDESHOW:
+      if (!shownValid) break;
+      if (transActive) finishTransition();
+      overlayVisible = !overlayVisible;
+      overlayUntil = millis() + OVERLAY_MS;
+      redraw();
+      break;
+    case SCR_PREVIEW: if (confirmOpen) { confirmOpen = false; redraw(); } break;
+    case SCR_COLOR_TEST: goBack(); break;
+    default: break;
+  }
+}
+
+static void onTouchUp() {
+  if (swallowTouch) { swallowTouch = false; return; }
+  const int dx = lastX - downX, dy = lastY - downY;
+  if (screen == SCR_KEYBOARD) {
+    if (pressKey >= 0) { const int k = pressKey; pressKey = -1; keyAction(k); }
+    return;
+  }
+  if (pressHit >= 0 && pressHit < hitCount && !pressCancelled) {
+    const Hit h = hits[pressHit];
+    pressHit = -1;
+    if (h.act == ACT_SLIDER) { prefs.putUChar(SETTINGS[S_BRIGHT].key, cfg[S_BRIGHT]); return; }
+    performAction(h.act, h.arg);
+    return;
+  }
+  pressHit = -1;
+  if (abs(dx) > 70 && abs(dx) > abs(dy) * 3 / 2) { onSwipe(dx < 0 ? 1 : -1); return; }
+  if (abs(dx) < 28 && abs(dy) < 28) onTapNothing();
+}
+
+static void handleTouch() {
+  const bool touched = touch_touched();
+  if (touched) {
+    const int x = clampi(touch_last_x, 0, SCREEN_W - 1), y = clampi(touch_last_y, 0, SCREEN_H - 1);
+    if (!touchDown) {
+      touchDown = true;
+      downX = lastX = x; downY = lastY = y;
+      onTouchDown(x, y);
+    } else if (x != lastX || y != lastY) {
+      lastX = x; lastY = y;
+      onTouchMove(x, y);
+    }
+  } else if (touchDown) {
+    touchDown = false;
+    onTouchUp();
+  }
+}
+
+// =====================================================================
+//  REQUESTS FROM THE WEBSITE (applied on the screen task)
+// =====================================================================
+
+static void applyWebRequests() {
+  bool changed = false;
+  for (int i = 0; i < S_COUNT; ++i) {
+    const int v = webSetting[i];
+    if (v < 0) continue;
+    webSetting[i] = -1;
+    setSetting(i, v, true);
+    changed = true;
+  }
+  const uint8_t cmd = remoteCmd;
+  if (cmd) {
+    remoteCmd = 0;
+    if (sleeping) wakeScreen();
+    wakeUntil = millis() + 120000;
+    if (screen == SCR_SLIDESHOW) {
+      if (cmd == 1) advanceSlide(-1, true);
+      else if (cmd == 2) advanceSlide(1, true);
+      else if (cmd == 3) { slideshowPaused = !slideshowPaused; slideShownAt = millis(); changed = true; }
+    }
+  }
+  if (changed && !transActive && screen != SCR_KEYBOARD) redraw();
+}
+
+// =====================================================================
+//  HOUSEKEEPING (about twice a second)
+// =====================================================================
+
+static uint32_t lastHousekeeping = 0;
+
+static void housekeeping() {
+  const uint32_t now = millis();
+  if (now - lastHousekeeping < 400) return;
+  lastHousekeeping = now;
+
+  // night rest
+  bool night = false;
+  struct tm t;
+  const bool haveTime = getLocalTime(&t, 0);
+  if (cfg[S_NIGHT] && haveTime && cfg[S_NFROM] != cfg[S_NTO]) {
+    const int h = t.tm_hour, from = cfg[S_NFROM], to = cfg[S_NTO];
+    night = from < to ? (h >= from && h < to) : (h >= from || h < to);
+  }
+  const bool rest = night && !touchDown && (int32_t)(now - wakeUntil) > 0;
+  if (rest && !sleeping) {
+    if (transActive) finishTransition();
+    if (screen != SCR_SLIDESHOW) enterSlideshow();
+    overlayVisible = false;
+    sleeping = true;
+    applyBacklight();
+    Serial.println("Night rest: screen off.");
+  } else if (!rest && sleeping) {
+    wakeScreen();
+  }
+  if (sleeping) return;
+
+  if (toastText[0] && (int32_t)(toastUntil - now) <= 0) {
+    toastText[0] = 0;
+    if (!transActive && screen != SCR_KEYBOARD) redraw();
+  }
+  if (overlayVisible && !touchDown && (int32_t)(now - overlayUntil) > 0) {
+    overlayVisible = false;
+    if (screen == SCR_SLIDESHOW && !transActive) redraw();
+  }
+  // menus fall back to the slideshow when nobody is using them
+  if (screen != SCR_SLIDESHOW && !touchDown) {
+    uint32_t limit = IDLE_RETURN_MS;
+    if (screen == SCR_KEYBOARD || screen == SCR_WIFI_LIST || screen == SCR_ADD) limit = IDLE_RETURN_MS * 4;
+    if (now - lastTouchAt > limit) enterSlideshow();
+  }
+  if (screen == SCR_SLIDESHOW && !transActive) {
+    if (!shownValid) redraw();                                  // live progress on the welcome screen
+    else if (cfg[S_CLOCK] && haveTime && t.tm_min != lastClockMinute && !loaderActive) {
+      lastClockMinute = t.tm_min;
+      redraw();
+    }
+  }
+  if (screen == SCR_SETTINGS && settingsTab == 3 && !touchDown) redraw();   // live numbers on About
+}
+
+// =====================================================================
+//  STARTUP GREETING  (/startup/startup_frame_00.jpg ... _08.jpg)
+// =====================================================================
+
+static bool playStartupGreeting() {
+  if (!SD.exists("/startup/startup_frame_00.jpg")) return false;
+  Serial.println("Playing the startup greeting.");
+  const uint32_t started = millis();
+  int frame = 0;
+  bool skipped = false;
+  while (millis() - started < STARTUP_GREETING_MS && !skipped) {
+    Job* j = &jobScratch;
+    j->type = JOB_FILE; j->n = 0; j->fit = FIT_BLACK; j->dst = slideNext;
+    snprintf(j->path, sizeof(j->path), "/startup/startup_frame_%02d.jpg", frame);
+    const uint32_t id = postJob(j);
+    const uint32_t waitFrom = millis();
+    while (!jobFinished(id) && millis() - waitFrom < 5000) {
+      delay(2);
+      if (touch_touched()) skipped = true;
+    }
+    if (!jobFinished(id) || !jobDoneOk) break;                  // missing or unreadable frame
+    memcpy(canvasPx, slideNext, (size_t)SCREEN_W * SCREEN_H * 2);
+    markAllDirty();
+    present();
+    frame = (frame + 1) % 9;
+    for (int i = 0; i < 30 && !skipped; ++i) { delay(2); if (touch_touched()) skipped = true; }
+  }
+  for (int i = 0; i < 200 && touch_touched(); ++i) delay(5);   // wait for the finger to lift
+  return frame > 0 || millis() - started >= STARTUP_GREETING_MS;
+}
+
+// =====================================================================
+//  WEBSITE  (runs in its own task; talks to the screen task through flags)
+// =====================================================================
+
+// A file name we are willing to touch: plain name inside /photos, nothing sneaky.
+static bool safePhotoName(const String& name) {
+  if (name.length() == 0 || name.length() >= NAME_LEN) return false;
+  if (name[0] == '.') return false;
+  if (name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || name.indexOf("..") >= 0) return false;
+  return hasJpegExtension(name.c_str());
+}
+
+// Reduce whatever the browser sent to a tidy "name.jpg".
+static void tidyUploadName(const String& original, char* out, size_t outSize) {
+  const char* s = original.c_str();
+  const char* slash = strrchr(s, '/');
+  if (slash) s = slash + 1;
+  slash = strrchr(s, '\\');
+  if (slash) s = slash + 1;
+  const char* dot = strrchr(s, '.');
+  size_t baseLen = dot ? (size_t)(dot - s) : strlen(s);
+  if (baseLen > 48) baseLen = 48;
+  size_t n = 0;
+  for (size_t i = 0; i < baseLen && n + 6 < outSize; ++i) {
+    const char c = s[i];
+    const bool keep = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '_';
+    if (keep) out[n++] = c;
+    else if (n > 0 && out[n - 1] != '_') out[n++] = '_';
+  }
+  while (n > 0 && out[n - 1] == '_') --n;
+  if (n == 0) { memcpy(out, "photo", 5); n = 5; }
+  strcpy(out + n, ".jpg");
+}
+
+static bool findPhotoCopy(const String& name, PhotoInfo* out) {
+  bool found = false;
+  xSemaphoreTake(libMutex, portMAX_DELAY);
+  const PhotoInfo* t = libTable[libActive];
+  for (int i = 0; i < libCount; ++i) {
+    if (strcmp(t[i].name, name.c_str()) == 0) { *out = t[i]; found = true; break; }
+  }
+  xSemaphoreGive(libMutex);
+  return found;
+}
+
+static void handleRoot() {
+  server.send_P(200, "text/html", INDEX_HTML);
+}
+
+static void handleStatus() {
+  char buf[640];
+  int n = snprintf(buf, sizeof(buf),
+                   "{\"version\":\"%s\",\"photos\":%d,\"slide\":%d,\"slides\":%d,\"paused\":%s,\"scanning\":%s,"
+                   "\"sdTotalMB\":%u,\"sdUsedMB\":%u,\"settings\":{",
+                   FW_VERSION, libCount, shownValid ? shownPos : 0, slideCount,
+                   slideshowPaused ? "true" : "false",
+                   (scanRunning || scanRequested || uploadsPending || libPendingReady) ? "true" : "false",
+                   (unsigned)sdTotalMB, (unsigned)sdUsedMB);
+  for (int i = 0; i < S_COUNT && n < (int)sizeof(buf) - 40; ++i) {
+    n += snprintf(buf + n, sizeof(buf) - n, "%s\"%s\":%d", i ? "," : "", SETTINGS[i].key, (int)cfg[i]);
+  }
+  snprintf(buf + n, sizeof(buf) - n, "}}");
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", buf);
+}
+
+static size_t jsonEscape(const char* in, char* out, size_t outSize) {
+  size_t n = 0;
+  for (; *in && n + 7 < outSize; ++in) {
+    const unsigned char c = (unsigned char)*in;
+    if (c == '"' || c == '\\') { out[n++] = '\\'; out[n++] = (char)c; }
+    else if (c < 0x20) n += snprintf(out + n, outSize - n, "\\u%04x", c);
+    else out[n++] = (char)c;
+  }
+  out[n] = 0;
+  return n;
+}
+
+static void handlePhotoList() {
+  // Take a private copy so the screen task is never kept waiting on a slow phone.
+  xSemaphoreTake(libMutex, portMAX_DELAY);
+  const int count = libCount;
+  PhotoInfo* copy = count ? (PhotoInfo*)ps_malloc((size_t)count * sizeof(PhotoInfo)) : nullptr;
+  if (copy) memcpy(copy, libTable[libActive], (size_t)count * sizeof(PhotoInfo));
+  xSemaphoreGive(libMutex);
+
+  server.sendHeader("Cache-Control", "no-store");
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json", "");
+  char buf[1200];
+  size_t used = 0;
+  buf[used++] = '[';
+  for (int i = 0; copy && i < count; ++i) {
+    char name[NAME_LEN * 6];
+    jsonEscape(copy[i].name, name, sizeof(name));
+    char item[NAME_LEN * 6 + 80];
+    const int len = snprintf(item, sizeof(item), "%s{\"n\":\"%s\",\"s\":%u,\"d\":\"%s\"}", i ? "," : "", name,
+                             (unsigned)copy[i].size, (copy[i].flags & PHOTO_HAS_DATE) ? copy[i].date : "");
+    if (used + len >= sizeof(buf) - 2) { server.sendContent(buf, used); used = 0; }
+    memcpy(buf + used, item, len);
+    used += len;
+  }
+  buf[used++] = ']';
+  server.sendContent(buf, used);
+  server.sendContent("");                                 // end of chunked reply
+  if (copy) free(copy);
+}
+
+static void handleThumb() {
+  const String name = server.arg("f");
+  PhotoInfo p;
+  if (!safePhotoName(name) || !findPhotoCopy(name, &p)) { server.send(404, "text/plain", "No such photo"); return; }
+  const size_t bytes = (size_t)THUMB_W * THUMB_H * 2;
+  uint16_t* px = (uint16_t*)ps_malloc(bytes);
+  if (!px) { server.send(503, "text/plain", "Busy"); return; }
+  if (!makeThumb(&p, px, nullptr)) { free(px); server.send(500, "text/plain", "Cannot read photo"); return; }
+  server.sendHeader("Cache-Control", "max-age=604800");
+  server.setContentLength(bytes);
+  server.send(200, "application/octet-stream", "");
+  server.sendContent((const char*)px, bytes);
+  free(px);
+}
+
+static void handlePhotoFile() {
+  const String name = server.arg("f");
+  if (!safePhotoName(name)) { server.send(404, "text/plain", "No such photo"); return; }
+  char path[NAME_LEN + 16];
+  photoPath(name.c_str(), path, sizeof(path));
+  File f = SD.open(path, FILE_READ);
+  if (!f) { server.send(404, "text/plain", "No such photo"); return; }
+  server.streamFile(f, "image/jpeg");
+  f.close();
+}
+
+static void handleDelete() {
+  const String name = server.arg("f");
+  if (!safePhotoName(name)) { server.send(400, "text/plain", "Bad name"); return; }
+  char path[NAME_LEN + 24];
+  photoPath(name.c_str(), path, sizeof(path));
+  if (!SD.remove(path)) { server.send(404, "text/plain", "No such photo"); return; }
+  thumbPath(name.c_str(), path, sizeof(path));
+  SD.remove(path);
+  requestScan();
+  server.send(200, "text/plain", "OK");
+}
+
+static void handleCommand() {
+  const String c = server.arg("c");
+  if (c == "prev") remoteCmd = 1;
+  else if (c == "next") remoteCmd = 2;
+  else if (c == "toggle") remoteCmd = 3;
+  else { server.send(400, "text/plain", "Unknown command"); return; }
+  server.send(200, "text/plain", "OK");
+}
+
+static void handleSet() {
+  const String key = server.arg("k");
+  const int value = server.arg("v").toInt();
+  for (int i = 0; i < S_COUNT; ++i) {
+    if (key == SETTINGS[i].key) {
+      webSetting[i] = (int16_t)clampi(value, SETTINGS[i].lo, SETTINGS[i].hi);
+      server.send(200, "text/plain", "OK");
+      return;
+    }
+  }
+  server.send(400, "text/plain", "Unknown setting");
+}
+
+#define UPLOAD_TEMP PHOTO_DIR "/.incoming.part"
+
+static void handleUploadData() {
+  HTTPUpload& up = server.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    upStatus = 0; upMessage = "";
+    if (upFile) upFile.close();
+    String lower = up.filename;
+    lower.toLowerCase();
+    if (!(lower.endsWith(".jpg") || lower.endsWith(".jpeg"))) { upStatus = 415; upMessage = "Only JPEG photos can be stored"; return; }
+    if (!sdReady) { upStatus = 507; upMessage = "The frame has no memory card"; return; }
+    if (!SD.exists(PHOTO_DIR)) SD.mkdir(PHOTO_DIR);
+    SD.remove(UPLOAD_TEMP);
+    upFile = SD.open(UPLOAD_TEMP, FILE_WRITE);
+    if (!upFile) { upStatus = 507; upMessage = "The memory card could not be written"; }
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (upStatus != 0 || !upFile) return;
+    if (up.totalSize == 0 && up.currentSize >= 2 && !(up.buf[0] == 0xFF && up.buf[1] == 0xD8)) {
+      upStatus = 415; upMessage = "That file is not a JPEG photo";
+    } else if (upFile.write(up.buf, up.currentSize) != up.currentSize) {
+      upStatus = 507; upMessage = "The memory card is full";
+    }
+    if (upStatus != 0) { upFile.close(); SD.remove(UPLOAD_TEMP); }
+    lastUploadAt = millis();
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (upFile) upFile.close();
+    if (upStatus != 0) return;
+    if (up.totalSize < 64) { SD.remove(UPLOAD_TEMP); upStatus = 400; upMessage = "The photo arrived empty"; return; }
+    char name[64];
+    tidyUploadName(up.filename, name, sizeof(name));
+    char path[NAME_LEN + 16];
+    photoPath(name, path, sizeof(path));
+    for (int n = 2; SD.exists(path) && n < 1000; ++n) {       // never overwrite an existing photo
+      char alt[72];
+      const size_t baseLen = strlen(name) - 4;
+      snprintf(alt, sizeof(alt), "%.*s_%d.jpg", (int)baseLen, name, n);
+      photoPath(alt, path, sizeof(path));
+    }
+    if (!SD.rename(UPLOAD_TEMP, path)) { SD.remove(UPLOAD_TEMP); upStatus = 507; upMessage = "The photo could not be saved"; return; }
+    Serial.printf("Upload saved: %s (%u bytes)\n", path, (unsigned)up.totalSize);
+    lastUploadAt = millis();
+    uploadsPending = true;                                     // screen task rescans once uploads pause
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    if (upFile) upFile.close();
+    SD.remove(UPLOAD_TEMP);
+    upStatus = 400; upMessage = "Upload interrupted";
+  }
+}
+
+static void handleUploadDone() {
+  if (upStatus == 0) server.send(200, "text/plain", "OK");
+  else server.send(upStatus, "text/plain", upMessage);
+}
+
+static void webMain(void* arg) {
+  (void)arg;
+  for (;;) {
+    server.handleClient();
+    vTaskDelay(pdMS_TO_TICKS(2));
+  }
+}
+
+static void startWebsite() {
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/api/status", HTTP_GET, handleStatus);
+  server.on("/api/photos", HTTP_GET, handlePhotoList);
+  server.on("/thumb", HTTP_GET, handleThumb);
+  server.on("/photo", HTTP_GET, handlePhotoFile);
+  server.on("/api/delete", HTTP_POST, handleDelete);
+  server.on("/api/cmd", HTTP_POST, handleCommand);
+  server.on("/api/set", HTTP_POST, handleSet);
+  server.on("/upload", HTTP_POST, handleUploadDone, handleUploadData);
+  server.onNotFound([]() { server.send(404, "text/plain", "Not found"); });
+  server.begin();
+  if (MDNS.begin(FRAME_HOSTNAME)) MDNS.addService("http", "tcp", 80);
+  xTaskCreatePinnedToCore(webMain, "pf-web", 10240, nullptr, 1, nullptr, 0);
+  webStarted = true;
+  Serial.printf("Website: http://%s  or  http://" FRAME_HOSTNAME ".local\n", ipText);
+}
+
+// =====================================================================
+//  SETUP
+// =====================================================================
+
+static void haltWithMessage(const char* message) {
+  Serial.println(message);
+  while (true) delay(1000);
+}
+
+static bool allocateBuffers() {
+  const size_t frameBytes = (size_t)SCREEN_W * SCREEN_H * 2;
+  slideCur = (uint16_t*)psAlloc(frameBytes);
+  slideNext = (uint16_t*)psAlloc(frameBytes);
+  libTable[0] = (PhotoInfo*)psAlloc(sizeof(PhotoInfo) * MAX_PHOTOS);
+  libTable[1] = (PhotoInfo*)psAlloc(sizeof(PhotoInfo) * MAX_PHOTOS);
+  photoOrder = (int16_t*)psAlloc(sizeof(int16_t) * MAX_PHOTOS);
+  libView = (int16_t*)psAlloc(sizeof(int16_t) * MAX_PHOTOS);
+  slides = (Slide*)psAlloc(sizeof(Slide) * MAX_PHOTOS);
+  exifScratch = (uint8_t*)psAlloc(65536);
+  colOff0 = (int32_t*)psAlloc(sizeof(int32_t) * SCREEN_W);
+  colOff1 = (int32_t*)psAlloc(sizeof(int32_t) * SCREEN_W);
+  colFrac = (uint8_t*)psAlloc(SCREEN_W);
+  bool ok = slideCur && slideNext && libTable[0] && libTable[1] && photoOrder && libView && slides &&
+            exifScratch && colOff0 && colOff1 && colFrac;
+  for (int i = 0; i < THUMBS_PER_PAGE; ++i) {
+    thumbPx[i] = (uint16_t*)psAlloc((size_t)THUMB_W * THUMB_H * 2);
+    ok = ok && thumbPx[i];
+  }
+  if (ok) { memset(slideCur, 0, frameBytes); memset(slideNext, 0, frameBytes); }
+  return ok;
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  Serial.println();
+  Serial.println("========== PHOTO FRAME " FW_VERSION " ==========");
+
+  // Panel power / reset sequence through the PCA9557 expander.
+  Wire.begin(19, 20);
+  Out.reset();
+  Out.setMode(IO_OUTPUT);
+  Out.setState(IO0, IO_LOW);
+  Out.setState(IO1, IO_LOW);
+  delay(20);
+  Out.setState(IO0, IO_HIGH);
+  delay(100);
+  Out.setMode(IO1, IO_INPUT);
+
+  if (!lcd.begin()) haltWithMessage("Display initialization failed!");
+  lcd.setRotation(0);
+
+  if (!ledcAttach(TFT_BL, 5000, 8)) Serial.println("Backlight PWM attach failed.");
+  ledcWrite(TFT_BL, 0);                                        // stay dark until the first frame is ready
+
+  prefs.begin("photo-frame", false);
+  loadSettings();
+  applyTimeZone();
+
+  libMutex = xSemaphoreCreateMutex();
+  jpegMutex = xSemaphoreCreateMutex();
+  jobMutex = xSemaphoreCreateMutex();
+
+  if (!initDisplayBuffers()) haltWithMessage("Framebuffer initialization failed (is the patched LovyanGFX installed and PSRAM set to OPI?)");
+  if (!allocateBuffers()) haltWithMessage("Not enough PSRAM (set Tools > PSRAM > OPI PSRAM).");
+
+  // Something friendly on screen within a second of power-on.
+  redraw();
+  applyBacklight();
+
+  touch_init();
+
+  SPI.begin(SD_SCK, SD_MISO, SD_MOSI);
+  sdReady = SD.begin(SD_CS, SPI, SD_SPI_HZ, "/sd", 10);
+  if (!sdReady) {
+    SD.end();
+    sdReady = SD.begin(SD_CS, SPI, 4000000, "/sd", 10);        // slower, more forgiving
+  }
+  Serial.println(sdReady ? "SD card ready." : "No SD card detected.");
+
+  xTaskCreatePinnedToCore(workerMain, "pf-worker", 8192, nullptr, 1, &workerTask, 0);
+  if (sdReady) requestScan();                                  // happens in the background
+  wifiConnect(false);                                          // also in the background
+
+  if (sdReady && playStartupGreeting()) greetingHeldUntil = millis() + 8000;
+
+  lastTouchAt = millis();
+  slideShownAt = millis();
+  adoptLibrary();
+  redraw();
+  Serial.printf("Ready. Free heap %u, free PSRAM %u\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+}
+
+// =====================================================================
+//  MAIN LOOP  (screen task)
+// =====================================================================
+
+void loop() {
+  handleTouch();
+  adoptLibrary();
+  applyWebRequests();
+
+  const uint32_t now = millis();
+  if (uploadsPending && now - lastUploadAt > 1500) {           // a batch of uploads has finished
+    uploadsPending = false;
+    requestScan();
+  }
+  if (now - wifiLastPoll >= 300) { wifiLastPoll = now; wifiTick(); }
+
+  slideshowTick();
+  libraryTick();
+  housekeeping();
+
+  delay(transActive ? 1 : 8);
+}
+
+// =====================================================================
+//  WEB PAGE  (served to phones and computers)
+// =====================================================================
+
+const char INDEX_HTML[] PROGMEM = R"PFHTML(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#143a2b">
+<title>Photo Frame</title>
+<style>
+:root{color-scheme:light;--forest:#173f32;--green:#2e7657;--gold:#ca9c3d;--cream:#f5f2e9;--ink:#1e3029;--muted:#6f7b73;--line:#e2e6de;--danger:#a43e32}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;padding:30px 16px 50px;font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);background:radial-gradient(ellipse at 15% 0%,#e2eadc 0,transparent 42%),linear-gradient(145deg,#f7f5ef,#e9eee7);-webkit-tap-highlight-color:transparent}
+.shell{max-width:900px;margin:0 auto}
+header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:26px}
+.brand{display:flex;align-items:center;gap:12px}
+.mark{width:44px;height:44px;display:grid;place-items:center;border-radius:14px;color:#fff;background:var(--forest);box-shadow:0 8px 22px #173f322b;font-size:22px}
+.brand-name{font-size:15px;font-weight:800;letter-spacing:.08em;text-transform:uppercase}
+.brand-sub{margin-top:3px;color:var(--muted);font-size:12px}
+.status-pill{display:flex;align-items:center;gap:8px;padding:9px 13px;border:1px solid #d8e3d8;border-radius:99px;background:#ffffffb8;color:#42624e;font-size:12px;font-weight:700;white-space:nowrap}
+.dot{width:8px;height:8px;border-radius:50%;background:#43a66d;box-shadow:0 0 0 4px #43a66d20}
+.status-pill.off{color:var(--danger)}.status-pill.off .dot{background:#c9574a;box-shadow:0 0 0 4px #c9574a20}
+.hero{margin-bottom:22px}
+.eyebrow{color:var(--green);font-size:11px;font-weight:800;letter-spacing:.16em;text-transform:uppercase}
+h1{margin:9px 0 8px;font-size:clamp(28px,6vw,44px);line-height:1.04;letter-spacing:-.045em}
+.intro{max-width:590px;margin:0;color:#68766e;font-size:15px;line-height:1.6}
+.panel{overflow:hidden;margin-bottom:18px;border:1px solid var(--line);border-radius:24px;background:#fff;box-shadow:0 18px 55px #1c39220d,0 3px 10px #1c392208}
+.panel-top{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:20px 22px 14px}
+h2{margin:0;font-size:17px;letter-spacing:-.02em}
+.hint{color:var(--muted);font-size:12px}
+.drop{margin:0 18px;padding:30px 16px;text-align:center;border:1.5px dashed #b9cbbd;border-radius:18px;background:linear-gradient(145deg,#f8fbf7,#f1f6f0);transition:.18s ease;cursor:pointer}
+.drop.drag{border-color:var(--green);background:#e9f4eb;transform:scale(.995)}
+.upload-icon{width:52px;height:52px;display:grid;place-items:center;margin:0 auto 12px;border-radius:17px;background:#e0eee2;color:var(--forest);font-size:25px}
+.drop strong{display:block;font-size:15px}
+.drop p{margin:7px 0 0;color:var(--muted);font-size:12px}
+.browse{display:inline-block;margin-top:15px;padding:11px 18px;border-radius:10px;background:var(--forest);color:#fff;font-size:13px;font-weight:750}
+#picker{display:none}
+.check{display:flex;align-items:flex-start;gap:10px;margin:14px 22px 0;color:#4d5b53;font-size:13px;line-height:1.45}
+.check input{width:18px;height:18px;margin-top:1px;accent-color:var(--forest)}
+.queue{display:grid;gap:9px;padding:14px 18px 6px}
+.file{display:flex;align-items:center;gap:12px;padding:10px;border:1px solid #edf0eb;border-radius:13px;background:#fcfdfb}
+.thumb{width:48px;height:48px;flex:0 0 48px;object-fit:cover;border-radius:9px;background:#e8ece7}
+.file-info{min-width:0;flex:1}
+.file-name{overflow:hidden;color:#34443b;font-size:12px;font-weight:700;text-overflow:ellipsis;white-space:nowrap}
+.file-size{margin-top:4px;color:#89948c;font-size:11px}
+.file-state{color:var(--muted);font-size:11px;white-space:nowrap}
+.file-state.done{color:#258052;font-weight:750}.file-state.error{color:#b7473c;font-weight:750}
+.actions{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 22px 20px}
+button{font:inherit;cursor:pointer}
+.secondary{border:0;background:transparent;color:#758078;font-size:13px;padding:10px 4px}
+.primary{min-width:170px;padding:14px 19px;border:0;border-radius:12px;background:var(--forest);color:#fff;font-size:14px;font-weight:800;box-shadow:0 7px 16px #173f3226;transition:.15s ease}
+.primary:disabled,.secondary:disabled{opacity:.45;cursor:not-allowed}
+.progress-wrap{display:none;padding:6px 22px 4px}
+.progress-meta{display:flex;justify-content:space-between;gap:10px;margin-bottom:8px;color:#68766e;font-size:11px}
+.track{height:8px;overflow:hidden;border-radius:99px;background:#e9eee8}
+.bar{width:0;height:100%;border-radius:99px;background:linear-gradient(90deg,#2e7657,#78b88b);transition:width .12s linear}
+.notice{display:none;margin:10px 18px 0;padding:12px 14px;border-radius:11px;background:#edf6ef;color:#286344;font-size:13px;line-height:1.5}
+.notice.error{background:#fff0ed;color:var(--danger)}
+.remote{display:flex;align-items:center;justify-content:center;gap:14px;padding:4px 22px 8px}
+.round{width:64px;height:64px;border:0;border-radius:50%;background:#eef3ee;color:var(--forest);font-size:22px}
+.round.big{width:78px;height:78px;background:var(--gold);color:#1e2a22;font-size:26px}
+.now{padding:0 22px 20px;text-align:center;color:var(--muted);font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:10px;padding:0 18px 20px}
+.tile{position:relative;aspect-ratio:4/3;overflow:hidden;border-radius:12px;background:#e8ece7}
+.tile canvas{display:block;width:100%;height:100%}
+.tile .del{position:absolute;top:6px;right:6px;width:32px;height:32px;border:0;border-radius:50%;background:#000000a6;color:#fff;font-size:15px;line-height:32px;padding:0}
+.tile .cap{position:absolute;left:0;right:0;bottom:0;padding:14px 8px 6px;background:linear-gradient(transparent,#000000b0);color:#fff;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.empty{padding:6px 22px 22px;color:#98a29b;text-align:center;font-size:13px}
+.more{display:block;margin:0 auto 20px}
+.setting{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 22px;border-top:1px solid #f0f2ee;font-size:14px}
+.setting select{max-width:55%;padding:10px 12px;border:1px solid #d5ddd5;border-radius:10px;background:#fbfcfa;color:var(--ink);font:inherit;font-size:14px}
+.setting input[type=range]{width:55%;accent-color:var(--forest)}
+footer{margin-top:17px;color:#89948c;text-align:center;font-size:11px;line-height:1.6}
+@media(max-width:560px){body{padding:20px 10px 35px}.panel-top{padding:18px 16px 12px}.drop{margin:0 12px;padding:26px 12px}.queue{padding:12px 12px 4px}.actions{padding:8px 14px 16px;flex-direction:column-reverse;align-items:stretch}.primary{width:100%}.grid{padding:0 12px 16px;grid-template-columns:repeat(auto-fill,minmax(100px,1fr))}.setting{padding:12px 16px}.check{margin:14px 16px 0}}
+</style>
+</head>
+<body>
+<main class="shell">
+  <header>
+    <div class="brand">
+      <div class="mark">&#9635;</div>
+      <div><div class="brand-name">Photo Frame</div><div class="brand-sub">Home photo library</div></div>
+    </div>
+    <div class="status-pill" id="pill"><span class="dot"></span><span id="pillText">Connecting</span></div>
+  </header>
+
+  <section class="hero">
+    <div class="eyebrow">Joshua 24:15 &middot; King James Version</div>
+    <h1>As for me and my house,<br>we will serve the LORD.</h1>
+    <p class="intro">Send photos to your frame, see what is on it, and change how it plays.</p>
+  </section>
+
+  <section class="panel">
+    <div class="panel-top"><h2>Add photos</h2><span class="hint">JPG, PNG or WebP</span></div>
+    <div class="drop" id="drop">
+      <div class="upload-icon">&uarr;</div>
+      <strong>Choose photos from this device</strong>
+      <p>or drag them here</p>
+      <span class="browse">Choose photos</span>
+      <input id="picker" type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" multiple>
+    </div>
+    <label class="check"><input type="checkbox" id="shrink" checked><span>Resize photos to suit the frame. They load faster and take far less room. Untick to send the originals.</span></label>
+    <div class="queue" id="queue"></div>
+    <div class="progress-wrap" id="progressWrap">
+      <div class="progress-meta"><span id="progressLabel">Getting ready</span><strong id="progressPct">0%</strong></div>
+      <div class="track"><div class="bar" id="bar"></div></div>
+    </div>
+    <div class="notice" id="notice" role="status"></div>
+    <div class="actions">
+      <button class="secondary" id="clear" type="button" disabled>Clear selection</button>
+      <button class="primary" id="upload" type="button" disabled>Send to frame</button>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-top"><h2>On the frame now</h2><span class="hint" id="count"></span></div>
+    <div class="remote">
+      <button class="round" id="prev" type="button" aria-label="Previous photo">&#9664;</button>
+      <button class="round big" id="toggle" type="button" aria-label="Play or pause">&#10074;&#10074;</button>
+      <button class="round" id="next" type="button" aria-label="Next photo">&#9654;</button>
+    </div>
+    <div class="now" id="now">&nbsp;</div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-top"><h2>Photos on the frame</h2><span class="hint" id="space"></span></div>
+    <div class="grid" id="grid"></div>
+    <div class="empty" id="empty">No photos yet.</div>
+    <button class="secondary more" id="more" type="button" style="display:none">Show more</button>
+  </section>
+
+  <section class="panel">
+    <div class="panel-top"><h2>Settings</h2><span class="hint">Changes apply straight away</span></div>
+    <div id="settings"></div>
+  </section>
+
+  <footer>Connected over your home Wi-Fi &middot; Photos are stored on the frame's memory card<br><span id="ver"></span></footer>
+</main>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const TW = 176, TH = 132;                      // must match THUMB_W / THUMB_H in the firmware
+  let files = [], busy = false, photos = [], shown = 0, lastCount = -1, settingsBuilt = false;
+
+  // ---------- JPEG / EXIF helpers ----------
+  function findExif(buf) {
+    const r = { seg: null, w: 0, h: 0, orient: 1 };
+    if (buf.length < 4 || buf[0] !== 0xFF || buf[1] !== 0xD8) return r;
+    let p = 2;
+    while (p + 4 <= buf.length) {
+      if (buf[p] !== 0xFF) break;
+      const m = buf[p + 1];
+      if (m === 0xFF) { p++; continue; }
+      if (m === 0xD8 || m === 0x01 || (m >= 0xD0 && m <= 0xD7)) { p += 2; continue; }
+      if (m === 0xD9 || m === 0xDA) break;
+      const len = (buf[p + 2] << 8) | buf[p + 3];
+      if (len < 2) break;
+      if (m >= 0xC0 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) {
+        if (p + 9 <= buf.length) { r.h = (buf[p + 5] << 8) | buf[p + 6]; r.w = (buf[p + 7] << 8) | buf[p + 8]; }
+        break;
+      }
+      if (m === 0xE1 && !r.seg && len >= 16 && p + 2 + len <= buf.length &&
+          buf[p + 4] === 0x45 && buf[p + 5] === 0x78 && buf[p + 6] === 0x69 && buf[p + 7] === 0x66 &&
+          buf[p + 8] === 0 && buf[p + 9] === 0) {
+        r.seg = buf.slice(p, p + 2 + len);
+        r.orient = exifOrientation(r.seg, false);
+      }
+      p += 2 + len;
+    }
+    return r;
+  }
+  // Reads the rotation tag of an EXIF segment; with reset=true also sets it to "upright".
+  function exifOrientation(seg, reset) {
+    const t = 10;
+    if (seg.length < t + 8) return 1;
+    const le = seg[t] === 0x49;
+    const u16 = o => le ? (seg[o] | (seg[o + 1] << 8)) : ((seg[o] << 8) | seg[o + 1]);
+    const u32 = o => (le ? (seg[o] | (seg[o + 1] << 8) | (seg[o + 2] << 16) | (seg[o + 3] << 24))
+                         : ((seg[o] << 24) | (seg[o + 1] << 16) | (seg[o + 2] << 8) | seg[o + 3])) >>> 0;
+    if (u16(t + 2) !== 42) return 1;
+    const ifd = t + u32(t + 4);
+    if (ifd + 2 > seg.length) return 1;
+    const n = u16(ifd);
+    for (let i = 0; i < n; i++) {
+      const e = ifd + 2 + i * 12;
+      if (e + 12 > seg.length) break;
+      if (u16(e) === 0x0112) {
+        const v = u16(e + 8);
+        if (reset) { seg[e + 8] = le ? 1 : 0; seg[e + 9] = le ? 0 : 1; }
+        return v;
+      }
+    }
+    return 1;
+  }
+  // Turns any picked image into a JPEG the frame can show quickly, keeping its date and place.
+  async function prepare(file) {
+    const isJpeg = /\.jpe?g$/i.test(file.name) || file.type === "image/jpeg";
+    const base = file.name.replace(/\.[^.]+$/, "") || "photo";
+    const shrink = $("shrink").checked;
+    if (isJpeg && !shrink) return { blob: file, name: base + ".jpg" };
+    let info = { seg: null, w: 0, h: 0, orient: 1 };
+    if (isJpeg) info = findExif(new Uint8Array(await file.slice(0, 262144).arrayBuffer()));
+    let src, w, h;
+    try {
+      src = await createImageBitmap(file, { imageOrientation: "from-image" });
+      w = src.width; h = src.height;
+    } catch (e) {
+      src = await new Promise((ok, no) => {
+        const im = new Image();
+        im.onload = () => ok(im);
+        im.onerror = () => no(new Error("unreadable"));
+        im.src = URL.createObjectURL(file);
+      });
+      w = src.naturalWidth; h = src.naturalHeight;
+    }
+    const limit = shrink ? 1600 : 4096;
+    const s = Math.min(1, limit / Math.max(w, h));
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(w * s));
+    c.height = Math.max(1, Math.round(h * s));
+    const g = c.getContext("2d");
+    g.fillStyle = "#fff";
+    g.fillRect(0, 0, c.width, c.height);
+    g.imageSmoothingQuality = "high";
+    g.drawImage(src, 0, 0, c.width, c.height);
+    if (src.close) src.close();
+    let blob = await new Promise(ok => c.toBlob(ok, "image/jpeg", 0.86));
+    if (!blob) throw new Error("convert");
+    if (info.seg) {
+      // The browser has already turned the picture upright (unless it ignored the tag).
+      const sideways = info.orient >= 5 && info.w !== info.h;
+      if (!sideways || (w === info.h && h === info.w)) exifOrientation(info.seg, true);
+      const head = new Uint8Array(await blob.slice(0, 24).arrayBuffer());
+      let at = 2;
+      if (head[2] === 0xFF && head[3] === 0xE0) at = 4 + ((head[4] << 8) | head[5]);
+      blob = new Blob([blob.slice(0, at), info.seg, blob.slice(at)], { type: "image/jpeg" });
+    }
+    return { blob, name: base + ".jpg" };
+  }
+
+  // ---------- upload ----------
+  const fmtSize = n => n < 1048576 ? Math.max(1, Math.round(n / 1024)) + " KB" : (n / 1048576).toFixed(1) + " MB";
+  function setNotice(msg, bad) {
+    const n = $("notice");
+    n.textContent = msg; n.className = "notice" + (bad ? " error" : ""); n.style.display = msg ? "block" : "none";
+  }
+  function renderQueue() {
+    const q = $("queue");
+    q.replaceChildren();
+    $("upload").disabled = busy || !files.length;
+    $("clear").disabled = busy || !files.length;
+    $("upload").textContent = files.length ? "Send " + files.length + (files.length === 1 ? " photo" : " photos") + " to frame" : "Send to frame";
+    files.forEach((f, i) => {
+      const row = document.createElement("div"); row.className = "file";
+      const img = document.createElement("img"); img.className = "thumb"; img.alt = ""; img.src = URL.createObjectURL(f);
+      img.onload = () => URL.revokeObjectURL(img.src);
+      const info = document.createElement("div"); info.className = "file-info";
+      const name = document.createElement("div"); name.className = "file-name"; name.textContent = f.name;
+      const size = document.createElement("div"); size.className = "file-size"; size.textContent = fmtSize(f.size);
+      const st = document.createElement("div"); st.className = "file-state"; st.id = "st" + i; st.textContent = "Ready";
+      info.append(name, size); row.append(img, info, st); q.appendChild(row);
+    });
+  }
+  function addFiles(list) {
+    const ok = Array.from(list).filter(f => /^image\//.test(f.type) || /\.(jpe?g|png|webp)$/i.test(f.name));
+    const skipped = list.length - ok.length;
+    const seen = new Set(files.map(f => f.name + "|" + f.size));
+    ok.forEach(f => { const k = f.name + "|" + f.size; if (!seen.has(k)) { files.push(f); seen.add(k); } });
+    renderQueue();
+    setNotice(skipped ? skipped + " file(s) skipped because they are not pictures." : "", !!skipped);
+  }
+  function send(blob, name, onProgress) {
+    return new Promise((ok, no) => {
+      const data = new FormData();
+      data.append("photo", blob, name);
+      const x = new XMLHttpRequest();
+      x.open("POST", "/upload");
+      x.upload.onprogress = e => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
+      x.onload = () => x.status >= 200 && x.status < 300 ? ok() : no(new Error(x.responseText || ("Error " + x.status)));
+      x.onerror = () => no(new Error("The connection to the frame was lost"));
+      x.send(data);
+    });
+  }
+  async function uploadAll() {
+    if (busy || !files.length) return;
+    busy = true; renderQueue(); setNotice("");
+    $("progressWrap").style.display = "block";
+    let good = 0, bad = 0, lastError = "";
+    const total = files.length;
+    const show = f => { const p = Math.round(f * 100); $("bar").style.width = p + "%"; $("progressPct").textContent = p + "%"; };
+    const failed = [];
+    for (let i = 0; i < total; i++) {
+      const st = $("st" + i);
+      try {
+        st.textContent = "Preparing";
+        $("progressLabel").textContent = "Photo " + (i + 1) + " of " + total;
+        const item = await prepare(files[i]);
+        st.textContent = "Sending";
+        await send(item.blob, item.name, f => show((i + f) / total));
+        good++; st.textContent = "Sent"; st.className = "file-state done";
+      } catch (e) {
+        bad++; lastError = e.message || ""; failed.push(files[i]);
+        st.textContent = "Failed"; st.className = "file-state error";
+      }
+      show((i + 1) / total);
+    }
+    busy = false;
+    $("progressLabel").textContent = "Finished";
+    if (!bad) {
+      files = []; renderQueue();
+      setNotice(good + (good === 1 ? " photo" : " photos") + " sent. They will appear on the frame in a few seconds.");
+    } else {
+      files = failed; renderQueue();
+      setNotice(good + " sent, " + bad + " failed" + (lastError ? " (" + lastError + ")" : "") + ". Press the button to try those again.", true);
+    }
+    setTimeout(refresh, 3500);
+  }
+  const drop = $("drop"), picker = $("picker");
+  drop.addEventListener("click", e => { if (e.target !== picker) picker.click(); });
+  picker.addEventListener("change", () => { addFiles(picker.files); picker.value = ""; });
+  ["dragenter", "dragover"].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add("drag"); }));
+  ["dragleave", "drop"].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.remove("drag"); }));
+  drop.addEventListener("drop", e => addFiles(e.dataTransfer.files));
+  $("clear").addEventListener("click", () => { if (!busy) { files = []; renderQueue(); setNotice(""); $("progressWrap").style.display = "none"; } });
+  $("upload").addEventListener("click", uploadAll);
+
+  // ---------- photos on the frame ----------
+  const thumbQueue = [];
+  let thumbBusy = false;
+  async function pumpThumbs() {
+    if (thumbBusy) return;
+    thumbBusy = true;
+    while (thumbQueue.length) {
+      const job = thumbQueue.shift();
+      if (!job.cv.isConnected) continue;
+      try {
+        const r = await fetch("/thumb?f=" + encodeURIComponent(job.p.n) + "&s=" + job.p.s);
+        if (!r.ok) continue;
+        const b = new Uint8Array(await r.arrayBuffer());
+        const g = job.cv.getContext("2d"), im = g.createImageData(TW, TH), d = im.data;
+        for (let i = 0, j = 0; i + 1 < b.length && j < d.length; i += 2, j += 4) {
+          const v = (b[i] << 8) | b[i + 1];
+          d[j] = ((v >> 11) & 31) * 255 / 31; d[j + 1] = ((v >> 5) & 63) * 255 / 63; d[j + 2] = (v & 31) * 255 / 31; d[j + 3] = 255;
+        }
+        g.putImageData(im, 0, 0);
+      } catch (e) { /* frame busy; the tile stays grey */ }
+    }
+    thumbBusy = false;
+  }
+  const watcher = "IntersectionObserver" in window ? new IntersectionObserver(entries => {
+    entries.forEach(en => {
+      if (!en.isIntersecting) return;
+      watcher.unobserve(en.target);
+      thumbQueue.push({ cv: en.target, p: en.target.photo });
+      pumpThumbs();
+    });
+  }, { rootMargin: "200px" }) : null;
+  function niceDate(d) {
+    if (!d || d.length < 10) return "";
+    const m = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][parseInt(d.substr(5, 2), 10) - 1];
+    return m ? m + " " + parseInt(d.substr(8, 2), 10) + ", " + d.substr(0, 4) : "";
+  }
+  function renderGrid() {
+    const grid = $("grid");
+    grid.replaceChildren();
+    $("empty").style.display = photos.length ? "none" : "block";
+    photos.slice(0, shown).forEach(p => {
+      const tile = document.createElement("div"); tile.className = "tile";
+      const cv = document.createElement("canvas"); cv.width = TW; cv.height = TH; cv.photo = p;
+      const cap = document.createElement("div"); cap.className = "cap"; cap.textContent = niceDate(p.d) || p.n;
+      const del = document.createElement("button"); del.className = "del"; del.type = "button"; del.textContent = "✕";
+      del.setAttribute("aria-label", "Delete " + p.n);
+      del.addEventListener("click", async () => {
+        if (!confirm("Delete this photo from the frame?")) return;
+        try {
+          const r = await fetch("/api/delete?f=" + encodeURIComponent(p.n), { method: "POST" });
+          if (!r.ok) throw 0;
+          photos = photos.filter(q => q !== p); renderGrid();
+        } catch (e) { alert("The photo could not be deleted."); }
+      });
+      tile.append(cv, cap, del); grid.appendChild(tile);
+      if (watcher) watcher.observe(cv); else { thumbQueue.push({ cv, p }); pumpThumbs(); }
+    });
+    $("more").style.display = photos.length > shown ? "block" : "none";
+  }
+  $("more").addEventListener("click", () => { shown += 48; renderGrid(); });
+  async function loadPhotos() {
+    try {
+      const r = await fetch("/api/photos");
+      photos = await r.json();
+      photos.sort((a, b) => (b.d || "").localeCompare(a.d || "") || a.n.localeCompare(b.n));
+      if (!shown) shown = 24;
+      renderGrid();
+    } catch (e) { /* try again on the next refresh */ }
+  }
+
+  // ---------- status, remote and settings ----------
+  const HOURS = Array.from({ length: 24 }, (_, h) => (h % 12 === 0 ? 12 : h % 12) + (h < 12 ? " AM" : " PM"));
+  const SETTINGS = [
+    ["interval", "Change photo every", ["5 seconds", "10 seconds", "15 seconds", "30 seconds", "1 minute", "2 minutes", "5 minutes", "10 minutes", "30 minutes", "1 hour"]],
+    ["order", "Play order", ["Shuffle", "Oldest first", "Newest first"]],
+    ["trans", "Change with a", ["Fade", "Slide", "Quick cut"]],
+    ["fit", "Around photos", ["Soft blur", "Black", "Fill screen"]],
+    ["pairs", "Pair up tall photos", ["Off", "On"]],
+    ["caption", "Show date and place", ["Off", "On"]],
+    ["clock", "Show the time", ["Off", "On"]],
+    ["tz", "Time zone", ["US Eastern", "US Central", "US Mountain", "Arizona", "US Pacific", "Alaska", "Hawaii", "Atlantic", "UK / Ireland", "Central Europe", "UTC"]],
+    ["night", "Rest at night", ["Off", "On"]],
+    ["night_from", "Screen off at", HOURS],
+    ["night_to", "Screen on at", HOURS]
+  ];
+  function post(url) { return fetch(url, { method: "POST" }).catch(() => {}); }
+  function buildSettings(values) {
+    const box = $("settings");
+    box.replaceChildren();
+    const row = (label, control) => { const d = document.createElement("label"); d.className = "setting"; const s = document.createElement("span"); s.textContent = label; d.append(s, control); box.appendChild(d); };
+    const range = document.createElement("input");
+    range.type = "range"; range.min = 10; range.max = 255; range.value = values.brightness; range.id = "set_brightness";
+    let timer = 0;
+    range.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => post("/api/set?k=brightness&v=" + range.value), 120); });
+    row("Screen brightness", range);
+    SETTINGS.forEach(([key, label, options]) => {
+      const sel = document.createElement("select"); sel.id = "set_" + key;
+      options.forEach((o, i) => { const op = document.createElement("option"); op.value = i; op.textContent = o; sel.appendChild(op); });
+      sel.value = values[key];
+      sel.addEventListener("change", () => post("/api/set?k=" + key + "&v=" + sel.value));
+      row(label, sel);
+    });
+    settingsBuilt = true;
+  }
+  async function refresh() {
+    try {
+      const r = await fetch("/api/status");
+      if (!r.ok) throw 0;
+      const s = await r.json();
+      $("pill").className = "status-pill"; $("pillText").textContent = "Frame connected";
+      $("count").textContent = s.photos + (s.photos === 1 ? " photo" : " photos");
+      $("now").textContent = s.photos ? (s.slide ? "Showing " + s.slide + " of " + s.slides + " · " : "") + (s.paused ? "Paused" : "Playing") : "Waiting for photos";
+      $("toggle").innerHTML = s.paused ? "&#9654;" : "&#10074;&#10074;";
+      $("space").textContent = s.sdTotalMB ? ((s.sdTotalMB - s.sdUsedMB) / 1024).toFixed(1) + " GB free" : "";
+      $("ver").textContent = "Frame software " + s.version;
+      if (!settingsBuilt) buildSettings(s.settings);
+      else if (!document.activeElement || !/^set_/.test(document.activeElement.id)) {
+        Object.keys(s.settings).forEach(k => { const el = $("set_" + k); if (el) el.value = s.settings[k]; });
+      }
+      if (s.photos !== lastCount && !s.scanning) { lastCount = s.photos; loadPhotos(); }
+    } catch (e) {
+      $("pill").className = "status-pill off"; $("pillText").textContent = "Frame not responding";
+    }
+  }
+  [["prev", "prev"], ["next", "next"], ["toggle", "toggle"]].forEach(([id, cmd]) =>
+    $(id).addEventListener("click", async () => { await post("/api/cmd?c=" + cmd); setTimeout(refresh, 700); }));
+
+  window.__pf = { findExif, exifOrientation };   // exposed for testing only
+  renderQueue();
+  refresh();
+  setInterval(() => { if (!busy && !document.hidden) refresh(); }, 6000);
+})();
+</script>
+</body>
+</html>
+)PFHTML";
