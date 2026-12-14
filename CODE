@@ -248,101 +248,118 @@ bool allocateSlideBuffers() {
   return true;
 }
 
-// Touch-triggered three-ball loading animation inspired by the supplied
-// Uiverse CSS. The 1-second bounce cycle uses three 100 ms phase offsets.
-const int PUPPY_X = 310, PUPPY_Y = 180, PUPPY_W = 180, PUPPY_H = 120;
+// Touch-triggered hourglass loading animation based on the supplied Uiverse CSS.
+const int PUPPY_X = 320, PUPPY_Y = 160, PUPPY_W = 160, PUPPY_H = 160;
 uint16_t puppyLoaderBackground[PUPPY_W * PUPPY_H];
 bool puppyLoaderBackgroundSaved = false;
 volatile bool puppyAnimationRunning = false;
 TaskHandle_t puppyAnimationTaskHandle = nullptr;
 
-static void loaderBallPixel(uint16_t *frame, int x, int y, uint16_t color) {
-  if (x < 0 || x >= SCREEN_WIDTH || y < 0 || y >= SCREEN_HEIGHT) return;
-  frame[(size_t)y * SCREEN_WIDTH + x] = color;
+static void loaderPixel(uint16_t *canvas, int x, int y, uint16_t color) {
+  if (x >= 0 && x < 80 && y >= 0 && y < 160)
+    canvas[(size_t)y * 80 + x] = color;
 }
 
-static void drawLoaderBall(uint16_t *frame, int cx, int baselineY,
-                           int rise, int width, int height, uint16_t color) {
-  // Rasterize a vertically-scaled circle as an ellipse. This reproduces the
-  // CSS ball's squash/stretch at takeoff and landing without a full-frame draw.
-  const int rx = width / 2;
-  const int ry = height / 2;
-  const int cy = baselineY - rise - ry;
-  for (int y = -ry; y <= ry; ++y) {
-    const int py = cy + y;
-    if (py < PUPPY_Y || py >= PUPPY_Y + PUPPY_H) continue;
-    for (int x = -rx; x <= rx; ++x) {
-      if ((int64_t)x * x * ry * ry + (int64_t)y * y * rx * rx <=
-          (int64_t)rx * rx * ry * ry) {
-        loaderBallPixel(frame, cx + x, py, color);
-      }
+static void loaderLine(uint16_t *canvas, int x0, int y0, int x1, int y1,
+                       uint16_t color, int thickness = 1) {
+  int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+  int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+  int err = dx + dy;
+  while (true) {
+    for (int oy = -thickness / 2; oy <= thickness / 2; ++oy)
+      for (int ox = -thickness / 2; ox <= thickness / 2; ++ox)
+        loaderPixel(canvas, x0 + ox, y0 + oy, color);
+    if (x0 == x1 && y0 == y1) break;
+    int e2 = 2 * err;
+    if (e2 >= dy) { err += dy; x0 += sx; }
+    if (e2 <= dx) { err += dx; y0 += sy; }
+  }
+}
+
+static void drawHourglassCanvas(uint16_t *canvas, uint32_t elapsedMs) {
+  const uint16_t frameColor = displayColor565(103, 59, 20); // #673b14
+  const uint16_t sandColor = displayColor565(248, 177, 59); // #f8b13b
+  const uint16_t clearColor = 0x0000;
+  for (int i = 0; i < 80 * 160; ++i) canvas[i] = clearColor;
+
+  // Two-second cycle: sand transfers, then the hourglass flips during the
+  // final 20 percent of the cycle (matching the supplied CSS keyframes).
+  const uint32_t phase = elapsedMs % 2000U;
+  const float transfer = phase < 200U ? 0.0f :
+      phase < 1400U ? (phase - 200U) / 1200.0f : 1.0f;
+
+  // Outer frame and the narrow center separator.
+  for (int x = 0; x < 80; ++x) {
+    for (int t = 0; t < 4; ++t) {
+      loaderPixel(canvas, x, t, frameColor);
+      loaderPixel(canvas, x, 156 + t, frameColor);
     }
   }
-}
+  for (int y = 4; y < 156; ++y) {
+    loaderPixel(canvas, 39, y, frameColor);
+    loaderPixel(canvas, 40, y, frameColor);
+  }
 
-static void loaderBallPose(uint32_t phaseMs, int &rise, int &width, int &height) {
-  // CSS keyframes: squash, launch, brief apex, fall, then landing squash.
-  const float p = (phaseMs % 1000) / 10.0f;
-  rise = 0; width = 30; height = 30;
-  if (p < 10.0f) {
-    const float t = p / 10.0f;
-    width = (int)(30.0f + 9.0f * t);
-    height = (int)(30.0f - 6.0f * t);
-  } else if (p < 11.0f) {
-    width = 21; height = 36;
-  } else if (p < 39.0f) {
-    const float t = (p - 11.0f) / 28.0f;
-    const float eased = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
-    rise = (int)(75.0f * eased);
-  } else if (p < 41.0f) {
-    rise = 75;
-  } else if (p < 69.0f) {
-    const float t = (p - 41.0f) / 28.0f;
-    const float eased = t * t * t;
-    rise = (int)(75.0f * (1.0f - eased));
-  } else if (p < 70.0f) {
-    rise = 0;
-    width = 45; height = 12;
-  } else if (p < 80.0f) {
-    const float t = (p - 70.0f) / 10.0f;
-    width = (int)(45.0f - 21.0f * t);
-    height = (int)(12.0f + 24.0f * t);
-  } else if (p < 90.0f) {
-    const float t = (p - 80.0f) / 10.0f;
-    width = (int)(24.0f + 9.0f * t);
-    height = (int)(36.0f - 12.0f * t);
-  } else {
-    const float t = (p - 90.0f) / 10.0f;
-    width = (int)(33.0f - 3.0f * t);
-    height = (int)(24.0f + 6.0f * t);
+  // Hourglass outline: tapered upper and lower chambers.
+  loaderLine(canvas, 10, 8, 70, 8, frameColor, 3);
+  loaderLine(canvas, 10, 8, 35, 77, frameColor, 2);
+  loaderLine(canvas, 70, 8, 45, 77, frameColor, 2);
+  loaderLine(canvas, 35, 77, 45, 77, frameColor, 2);
+  loaderLine(canvas, 35, 83, 10, 152, frameColor, 2);
+  loaderLine(canvas, 45, 83, 70, 152, frameColor, 2);
+  loaderLine(canvas, 10, 152, 70, 152, frameColor, 3);
+
+  // Upper sand drains toward the neck; lower sand accumulates from it.
+  const int upperLevel = 16 + (int)(55.0f * transfer);
+  for (int y = upperLevel; y < 75; ++y) {
+    const float t = (y - 8) / 69.0f;
+    const int left = (int)(10 + 25 * t) + 3;
+    const int right = (int)(70 - 25 * t) - 3;
+    for (int x = left; x <= right; ++x) loaderPixel(canvas, x, y, sandColor);
+  }
+  const int lowerHeight = (int)(65.0f * transfer);
+  for (int y = 84; y < 84 + lowerHeight; ++y) {
+    const float t = (y - 83) / 69.0f;
+    const int halfWidth = (int)(5 + 25 * t);
+    for (int x = 40 - halfWidth; x <= 40 + halfWidth; ++x)
+      loaderPixel(canvas, x, y, sandColor);
+  }
+  // Falling stream of sand while the upper chamber is draining.
+  if (phase >= 200U && phase < 1400U) {
+    for (int y = 76; y <= 84; ++y)
+      for (int x = 38; x <= 41; ++x) loaderPixel(canvas, x, y, sandColor);
   }
 }
 
-static void drawLoaderBallsDirect(uint16_t *frame, uint32_t elapsedMs) {
+static void drawHourglassDirect(uint16_t *frame, uint32_t elapsedMs) {
   if (!frame || !puppyLoaderBackgroundSaved) return;
-  // Restore only the animation panel from the captured photo before drawing
-  // the next pose; this prevents trails while leaving the rest of the screen
-  // and the JPEG decoder's target untouched.
   for (int y = 0; y < PUPPY_H; ++y) {
     uint16_t *dst = frame + (size_t)(PUPPY_Y + y) * SCREEN_WIDTH + PUPPY_X;
     memcpy(dst, &puppyLoaderBackground[y * PUPPY_W],
            PUPPY_W * sizeof(uint16_t));
   }
 
-  const uint16_t colors[3] = {
-    displayColor565(153, 226, 208), // #99e2d0
-    displayColor565(255, 121, 218), // #ff79da
-    displayColor565(147, 86, 220)   // #9356dc
-  };
-  const int centers[3] = {PUPPY_X + 45, PUPPY_X + 90, PUPPY_X + 135};
-  const int baseline = PUPPY_Y + 94;
-  for (int i = 0; i < 3; ++i) {
-    int rise, width, height;
-    loaderBallPose(elapsedMs + (uint32_t)i * 100U, rise, width, height);
-    drawLoaderBall(frame, centers[i], baseline, rise, width, height, colors[i]);
+  uint16_t canvas[80 * 160];
+  drawHourglassCanvas(canvas, elapsedMs);
+  const uint32_t phase = elapsedMs % 2000U;
+  const float flip = phase < 1600U ? 0.0f :
+      ((phase - 1600U) / 400.0f) * 3.14159265f;
+  const bool flipped = flip > 0.0f;
+  // Rotate the complete hourglass around its center during the final 400 ms.
+  // Intermediate angles are rendered by inverse mapping into the local canvas.
+  const float c = cosf(flip), sn = sinf(flip);
+  for (int y = 0; y < 160; ++y) {
+    for (int x = 0; x < 160; ++x) {
+      const float dx = x - 80.0f, dy = y - 80.0f;
+      const int sx = (int)lroundf(c * dx + sn * dy + 40.0f);
+      const int sy = (int)lroundf(-sn * dx + c * dy + 80.0f);
+      if (sx < 0 || sx >= 80 || sy < 0 || sy >= 160) continue;
+      const uint16_t color = canvas[(size_t)sy * 80 + sx];
+      if (color == 0) continue;
+      frame[(size_t)(PUPPY_Y + y) * SCREEN_WIDTH + PUPPY_X + x] = color;
+    }
   }
 
-  // Make CPU-written PSRAM rows visible to the RGB panel's DMA scanout.
   for (int y = 0; y < PUPPY_H; ++y) {
     void *row = frame + (size_t)(PUPPY_Y + y) * SCREEN_WIDTH + PUPPY_X;
     esp_cache_msync(row, PUPPY_W * sizeof(uint16_t),
@@ -354,7 +371,7 @@ void puppyAnimationTask(void *parameter) {
   const uint32_t started = millis();
   uint16_t *front = (uint16_t *)displayFrameBuffers[displayFrontIndex];
   while (puppyAnimationRunning) {
-    drawLoaderBallsDirect(front, millis() - started);
+    drawHourglassDirect(front, millis() - started);
     vTaskDelay(pdMS_TO_TICKS(20));
   }
   puppyAnimationTaskHandle = nullptr;
@@ -370,13 +387,10 @@ void beginPuppyLoader() {
            PUPPY_W * sizeof(uint16_t));
   }
   puppyLoaderBackgroundSaved = true;
-
-  // Start from the original photo region; the animation task draws the first
-  // three-ball pose directly into the live framebuffer.
   puppyAnimationRunning = true;
-  if (xTaskCreatePinnedToCore(puppyAnimationTask, "loaderBalls", 4096, nullptr,
+  if (xTaskCreatePinnedToCore(puppyAnimationTask, "hourglass", 4096, nullptr,
                               1, &puppyAnimationTaskHandle, 0) != pdPASS) {
-    Serial.println("Could not start three-ball loading animation task.");
+    Serial.println("Could not start hourglass loading animation task.");
     puppyAnimationRunning = false;
     puppyAnimationTaskHandle = nullptr;
   }
